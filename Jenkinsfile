@@ -86,6 +86,8 @@ def runNotify(String status) {
         creds << string(credentialsId: 'notify-webhook-url', variable: 'NOTIFY_WEBHOOK_URL')
     }
     if (needsEmail) {
+        // SMTP_PORT, SMTP_STARTTLS and SMTP_TLS_VERIFY are no secrets: backup.notify
+        // reads them from the global env vars.
         creds << string(credentialsId: 'smtp-host',     variable: 'SMTP_HOST')
         creds << string(credentialsId: 'smtp-from',     variable: 'SMTP_FROM')
         creds << string(credentialsId: 'smtp-to',       variable: 'SMTP_TO')
@@ -197,7 +199,8 @@ pipeline {
     options {
         // Jira/Confluence exports can take from minutes to several hours; this is the
         // hard wall-clock cap for the whole build (backup + archive + upload). The
-        // per-backup poll wait is governed separately by POLL_TIMEOUT (see parameters).
+        // per-backup poll wait is governed separately by POLL_TIMEOUT (see parameters);
+        // the waits for Jira and Confluence add up and must fit in here.
         timeout(time: 8, unit: 'HOURS')
         timestamps()
         buildDiscarder(logRotator(numToKeepStr: '90'))
@@ -400,10 +403,14 @@ pipeline {
                 script {
                     if (!hasBackups()) {
                         // "No backup produced" outcome — severity per the policy.
-                        if (policyFor('nobackup') == 'abort') {
+                        def action = policyFor('nobackup')
+                        if (action == 'abort') {
                             error('No Jira or Confluence backup was produced — failing per policy.')
+                        } else if (action == 'unstable') {
+                            unstable('No Jira or Confluence backup was produced — skipping Archive and Upload.')
+                        } else {
+                            echo 'No Jira or Confluence backup was produced — skipping Archive and Upload (policy: continue).'
                         }
-                        unstable('No Jira or Confluence backup was produced — skipping Archive and Upload.')
                         return
                     }
                     withCredentials([
@@ -442,11 +449,12 @@ pipeline {
                     int code = creds ? withCredentials(creds) { runStatus(cmd) } : runStatus(cmd)
                     if (code != 0) {
                         def action = policyFor('upload')
-                        echo "[Upload] exit=${code} outcome=upload policy=${params.FAILURE_POLICY ?: 'balanced'} -> ${action}"
+                        echo "[Upload] exit=${code} outcome=upload policy=${env.FAILURE_POLICY ?: 'balanced'} -> ${action}"
                         if (action == 'abort') {
                             error("Upload failed (exit ${code}) — stopping per policy")
+                        } else if (action == 'unstable') {
+                            unstable("Upload had target failure(s) (exit ${code}) — continuing; build marked UNSTABLE")
                         }
-                        unstable("Upload had target failure(s) (exit ${code}) — continuing; build marked UNSTABLE")
                     }
                 }
             }
@@ -465,6 +473,11 @@ pipeline {
         // The Notify stage handles the success / unstable paths (and shows as its
         // own box). A hard FAILURE skips it, so notify from here instead.
         failure {
+            script { runNotify('failure') }
+        }
+        // So does a build that ran into the timeout above or was stopped by hand:
+        // there is no backup then either, and somebody has to know.
+        aborted {
             script { runNotify('failure') }
         }
         // cleanWs MUST run in `cleanup` (the guaranteed-last post block), not

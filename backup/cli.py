@@ -11,24 +11,30 @@ Automation (Jenkins / cron):
     python main.py --all --dry-run            # preview, no API calls / no cooldown burn
     python main.py --backup jira --skip-existing
     python main.py --validate                 # check the archive against its manifest
-    python main.py --cleanup --keep-days 28    # remove incomplete + old local backups
+    python main.py --cleanup --keep-days 28   # remove incomplete + old local backups
     python main.py --test-connection
     python main.py --show-config
     python main.py --configure
 
 Config comes from environment variables, optionally hydrated from a .env file
-(see .env.example). Exit codes: 0 success, 1 generic failure, 2 human action
-needed (e.g. refresh Jira cookies).
+(see .env.example). Exit codes: 0 success, 1 failure (expired cookies included),
+2 usage error.
+
+Author: David Malko. Version: see backup.__version__ (history: CHANGELOG.md).
 """
 import argparse
+import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from . import (archive, config, confluence, jenkins_export, jira, manifest,
                naming, notify, ui, upload)
 
 DEFAULT_OUT = Path("out")
 DEFAULT_ARCHIVE = Path("archive")
+PRODUCTS = ("jira", "confluence")
 WEBHOOK_CHANNEL_HINTS = ("chat", "slack", "discord", "teams", "webhook")
 
 # Strings that look like .env.example placeholders — never offered as a default.
@@ -37,7 +43,8 @@ _PLACEHOLDER_BITS = ("<", ">", "example.com", "YOUR_")
 
 def _pref(value: str) -> str | None:
     """Default to show in a prompt — hides obvious placeholder values so the
-    Configure flow doesn't look pre-filled with example junk."""
+    Configure flow doesn't look pre-filled with example junk. Not for secrets: they
+    have no placeholder in .env.example, and a password may well contain a "<"."""
     if not value or any(bit in value for bit in _PLACEHOLDER_BITS):
         return None
     return value
@@ -51,10 +58,22 @@ def _normalize_site(url: str) -> str:
     return url
 
 
-def _prompt_jira_cookies(cfg: config.Config) -> None:
-    """Prompt for the Jira cookie blob (cURL auto-extracted), validate, retry."""
+def _cookie_names(cookies: dict) -> str:
+    """The names in a paste, for the user to compare. Only what looks like a cookie
+    name: in a wrong paste the text before a "=" can be a token."""
+    names = [n for n in sorted(cookies)
+             if re.fullmatch(r"[\w.-]{1,64}", n) and not n.startswith("eyJ")]
+    return ", ".join(names) or "(none - paste did not register)"
+
+
+def _prompt_jira_cookies(cfg: config.Config) -> bool:
+    """Prompt for the Jira cookie blob (cURL auto-extracted), validate, retry.
+
+    cfg changes only when the required cookies are there. Returns True when cfg
+    holds a usable set afterwards.
+    """
     ui.section("Jira session cookies")
-    ui.info("Jira's backup endpoint is UI-gated — it needs your logged-in session")
+    ui.info("Jira's backup endpoint is UI-gated - it needs your logged-in session")
     ui.info("cookies (at minimum: tenant.session.token and atlassian.xsrf.token).")
     ui.info("Easiest way to grab them:")
     ui.info("  1. Log in, open  <your-site>/secure/admin/CloudExport.jspa")
@@ -63,29 +82,34 @@ def _prompt_jira_cookies(cfg: config.Config) -> None:
     ui.info("  3. Right-click -> Copy -> Copy as cURL (bash), and paste it ALL below")
     ui.info("Cookies are auto-extracted; a plain 'name=value; ...' blob also works.")
     while True:
-        raw = ui.prompt("Paste cURL or cookie blob", _pref(cfg.jira_cookies), secret=True)
+        raw = ui.prompt("Paste cURL or cookie blob", cfg.jira_cookies, secret="paste")
         if not raw:
-            break  # keep current value, skip
+            return False  # nothing set, nothing entered
         blob = jira.extract_cookie_blob(raw)
         cks = jira.cookies_from_blob(blob)
         missing = jira.missing_cookies(cks)
-        cfg.jira_cookies = blob
         if not missing:
+            cfg.jira_cookies = blob
             days = jira.session_token_days_left(cks)
             extra = f"; session token ~{days:.0f} days left" if days is not None else ""
             ui.ok(f"captured {len(cks)} cookie(s); required present{extra}")
-            break
+            return True
         # Safe to show cookie NAMES (not values) so the user sees what came through.
         ui.warn(f"MISSING required cookie(s): {missing}")
-        ui.info(f"got {len(cks)}: {', '.join(sorted(cks)) or '(none — paste did not register)'}")
-        ui.info("Copy as cURL from a logged-in request — the blob must include")
+        ui.info(f"got {len(cks)}: {_cookie_names(cks)}")
+        ui.info("Copy as cURL from a logged-in request - the blob must include")
         ui.info("tenant.session.token and atlassian.xsrf.token.")
         if not ui.confirm("Try pasting again?", default=True):
-            ui.warn("Saved an incomplete cookie set — the Jira stage will fail until fixed.")
-            break
+            ui.warn("Jira cookies not changed - the Jira stage needs a valid set.")
+            return False
 
 
 # ─────────────────────────── orchestration steps ───────────────────────────
+
+def _reason(exc: BaseException) -> str:
+    """Why a product failed. A module that exits has already printed its reason."""
+    return f"see above (exit code {exc.code})" if isinstance(exc, SystemExit) else str(exc)
+
 
 def do_backup(cfg: config.Config, products: list[str], out_dir: Path,
               archive_dir: Path, *, skip_existing: bool = False,
@@ -95,13 +119,13 @@ def do_backup(cfg: config.Config, products: list[str], out_dir: Path,
     `download_existing` (Jira only) skips triggering a new backup and downloads
     the most recent existing one — useful on cooldown / reruns.
     """
-    out_dir.mkdir(parents=True, exist_ok=True)
     errors = []
+    poll_timeout = config.as_int("POLL_TIMEOUT", cfg.poll_timeout, 21600)
 
     if "jira" in products:
         ui.section("Jira backup")
         if skip_existing and manifest.has_complete_today(archive_dir, "jira"):
-            ui.info("Skipping Jira — complete backup already exists today")
+            ui.info("Skipping Jira - complete backup already exists today")
         elif dry_run:
             ui.info(f"[DRY] would trigger Jira backup on {cfg.site_jira}")
         else:
@@ -116,17 +140,17 @@ def do_backup(cfg: config.Config, products: list[str], out_dir: Path,
                 try:
                     jira.run_backup(cfg.site_jira, cookies, out_dir,
                                     name_template=cfg.product_name_template,
-                                    poll_timeout=int(cfg.poll_timeout or 21600),
+                                    poll_timeout=poll_timeout,
                                     download_existing=download_existing,
                                     cooldown_action=cfg.jira_cooldown_action)
                 except (Exception, SystemExit) as exc:  # noqa: BLE001
-                    ui.error(f"Jira backup failed: {exc}")
+                    ui.error(f"Jira backup failed: {_reason(exc)}")
                     errors.append("jira")
 
     if "confluence" in products:
         ui.section("Confluence backup")
         if skip_existing and manifest.has_complete_today(archive_dir, "confluence"):
-            ui.info("Skipping Confluence — complete backup already exists today")
+            ui.info("Skipping Confluence - complete backup already exists today")
         elif dry_run:
             ui.info(f"[DRY] would trigger Confluence backup on {cfg.site_confluence}")
         elif not (cfg.atl_email and cfg.atl_token):
@@ -135,11 +159,18 @@ def do_backup(cfg: config.Config, products: list[str], out_dir: Path,
         else:
             try:
                 confluence.run_backup(cfg.site_confluence, cfg.atl_email, cfg.atl_token,
-                                      out_dir, name_template=cfg.product_name_template)
+                                      out_dir, name_template=cfg.product_name_template,
+                                      poll_timeout=poll_timeout)
             except (Exception, SystemExit) as exc:  # noqa: BLE001
-                ui.error(f"Confluence backup failed: {exc}")
+                ui.error(f"Confluence backup failed: {_reason(exc)}")
                 errors.append("confluence")
     return errors
+
+
+def _nothing_new(products: list[str], out_dir: Path, archive_dir: Path) -> bool:
+    """After --skip-existing: every product has its backup of today and ./out no export."""
+    return (not any(out_dir.glob("*.zip"))
+            and all(manifest.has_complete_today(archive_dir, p) for p in products))
 
 
 def do_archive(cfg: config.Config, out_dir: Path, archive_dir: Path, *,
@@ -193,7 +224,7 @@ def do_notify(cfg: config.Config, status: str, archive_dir: Path,
         return
     channels = [c.strip() for c in cfg.notify_channels.split(",") if c.strip()]
     if not channels:
-        ui.info("No notification channels configured — skipping.")
+        ui.info("No notification channels configured - skipping.")
         return
     report = notify.build_report(status, archive_dir, build_url)
     failures = notify.dispatch(channels, report, cfg.notify_webhook_url)
@@ -209,15 +240,24 @@ def do_validate(archive_dir: Path) -> bool:
     else:
         for issue in issues:
             ui.error(issue)
+    for path in manifest.unlisted_archives(archive_dir):
+        if manifest.is_finished_archive(path):
+            ui.warn(f"Not checked, no manifest: {path.name}")
     return ok
 
 
-def do_cleanup(out_dir: Path, archive_dir: Path, keep_days: int | None) -> None:
+def do_cleanup(out_dir: Path, archive_dir: Path, keep_days: int | None, *,
+               dry_run: bool = False) -> None:
     ui.section("Cleanup backups")
-    removed = manifest.cleanup(out_dir, archive_dir, keep_days)
+    removed = manifest.cleanup(out_dir, archive_dir, keep_days, dry_run=dry_run)
     for path in removed:
-        ui.info(f"removed {path}")
-    ui.ok(f"Cleaned {len(removed)} item(s)") if removed else ui.info("Nothing to clean")
+        ui.info(f"[DRY] would remove {path}" if dry_run else f"removed {path}")
+    if not removed:
+        ui.info("Nothing to clean")
+    elif dry_run:
+        ui.info(f"[DRY] {len(removed)} item(s), nothing was removed")
+    else:
+        ui.ok(f"Cleaned {len(removed)} item(s)")
 
 
 def do_test(cfg: config.Config) -> bool:
@@ -256,49 +296,52 @@ def do_export_jenkins(cfg: config.Config, out: Path = Path("jenkins-setup.groovy
         ui.info(f"  - {item}")
     ui.info("Next: open Jenkins -> Manage Jenkins -> Script Console, paste the file's")
     ui.info("contents, and click Run. It creates the credentials + the pipeline job.")
-    ui.warn("This file contains your real secrets (base64) — it is gitignored; "
+    ui.warn("This file contains your real secrets (base64) - it is gitignored; "
             "delete it after importing.")
 
 
 def do_refresh_cookies(cfg: config.Config,
-                       out: Path = Path("update-jira-cookies.groovy")) -> None:
+                       out: Path = Path("update-jira-cookies.groovy")) -> bool:
     """Monthly refresh: paste a fresh cURL, validate it, save .env, and write a
-    one-credential Groovy that updates just jira-cookies in Jenkins."""
+    one-credential Groovy that updates just jira-cookies in Jenkins. Returns False,
+    with nothing written, when there is no valid set of cookies."""
     ui.section("Refresh Jira cookies")
-    _prompt_jira_cookies(cfg)
-    if not cfg.jira_cookies:
-        ui.warn("No cookies entered — nothing to do.")
-        return
+    previous = cfg.jira_cookies
+    if not _prompt_jira_cookies(cfg):
+        ui.warn("No valid cookies - nothing was saved or written.")
+        return False
 
     if cfg.site_jira and ui.confirm("Test the new cookies against Jira now?", default=True):
         ok, msg = jira.test_connection(cfg.site_jira, cfg.jira_cookies)
         (ui.ok if ok else ui.error)(f"Jira: {msg}")
-        if not ok and not ui.confirm("Test failed — save and export anyway?", default=False):
+        if not ok and not ui.confirm("Test failed - save and export anyway?", default=False):
+            cfg.jira_cookies = previous
             ui.warn("Aborted; cookies not saved.")
-            return
+            return False
+    config.activate(cfg)
 
-    if ui.confirm("Save updated cookies to .env?", default=True):
-        config.save_env(cfg)
-        ui.ok("Updated .env")
+    if ui.confirm(f"Save updated cookies to {cfg.env_file}?", default=True):
+        config.save_env(cfg, only=("jira_cookies",))
+        ui.ok(f"Updated {cfg.env_file}")
 
     path = jenkins_export.write_cookie_update(cfg, out)
     ui.ok(f"Wrote {path}")
-    ui.info("Paste it into Jenkins → Manage Jenkins → Script Console → Run to update")
+    ui.info("Paste it into Jenkins -> Manage Jenkins -> Script Console -> Run to update")
     ui.info("the 'jira-cookies' credential in place. Then delete the file (it holds the cookie).")
+    return True
 
 
 def do_list(out_dir: Path, archive_dir: Path) -> None:
     ui.section("Local backups")
-    man = manifest.read(archive_dir)
-    if man:
-        arch = man.get("archive", {})
-        ui.table("Latest manifest", [
-            ("status", "complete" if man.get("complete") else "INCOMPLETE"),
-            ("created", man.get("created_utc", "?")),
-            ("products", ", ".join(man.get("products", [])) or "?"),
-            ("archive", f"{arch.get('name', '?')} "
-                        f"({arch.get('size', 0) / (1024 * 1024):.1f} MB)"),
-        ])
+    mans = manifest.read_all(archive_dir)
+    if mans:
+        ui.table("Manifests", [
+            (str(man["archive"].get("name", "?")), ", ".join((
+                "complete" if man.get("complete") else "INCOMPLETE",
+                "+".join(man.get("products", [])) or "?",
+                f"{(man['archive'].get('size') or 0) / (1024 * 1024):.1f} MB",
+                f"created {man.get('created_utc', '?')}")))
+            for man in mans])
     else:
         ui.info("No manifest in archive dir (no complete backup yet)")
 
@@ -312,9 +355,9 @@ def do_list(out_dir: Path, archive_dir: Path) -> None:
 
 
 def do_configure(cfg: config.Config) -> None:
-    ui.section("Configure credentials → .env")
+    ui.section(f"Configure credentials -> {cfg.env_file}")
     ui.info("Enter values; press Enter to accept the [default] / keep current.")
-    ui.info("Secrets (token, cookies, passwords) are entered HIDDEN — paste, then Enter.")
+    ui.info("Secrets (token, cookies, passwords) are entered HIDDEN - paste, then Enter.")
     ui.info("Minimum to back up: Jira needs site + cookies; Confluence needs email + token.")
 
     # ── Atlassian site & Confluence auth ──
@@ -327,14 +370,14 @@ def do_configure(cfg: config.Config) -> None:
     cfg.atl_email = ui.prompt("Atlassian account email", _pref(cfg.atl_email))
     ui.info("API token: create one at https://id.atlassian.com/manage-api-tokens")
     cfg.atl_token = ui.prompt("Atlassian API token (for Confluence)",
-                              _pref(cfg.atl_token), secret=True)
+                              cfg.atl_token, secret=True)
 
     _prompt_jira_cookies(cfg)
 
     # ── Archive ──
     ui.section("Archive")
     cfg.archive_password = ui.prompt("Archive password (blank = no encryption)",
-                                     _pref(cfg.archive_password), secret=True)
+                                     cfg.archive_password, secret=True)
     cfg.archive_compression = ui.prompt("Compression 0-9 (0=fastest, 9=smallest)",
                                         cfg.archive_compression or "5")
     ui.info("Archive layout:")
@@ -349,7 +392,7 @@ def do_configure(cfg: config.Config) -> None:
     cfg.archive_name_template = ui.prompt(
         "Archive (.7z) filename template", cfg.archive_name_template or naming.DEFAULT_ARCHIVE_TEMPLATE)
     cfg.backup_cron = ui.prompt(
-        "Jenkins schedule (cron) — e.g. 'H 2 * * 4' = Thursday ~02:00",
+        "Jenkins schedule (cron) - e.g. 'H 2 * * 4' = Thursday ~02:00",
         cfg.backup_cron or "H 2 * * 4")
     cfg.python_bin = ui.prompt(
         "Python executable for the Jenkins agent (blank = auto-detect; set a full "
@@ -362,12 +405,12 @@ def do_configure(cfg: config.Config) -> None:
     ui.info("GitHub repo on master. Override to decouple the build from GitHub:")
     ui.info("  - private mirror:   https://gitlab.yourco/team/atlassian-backup.git")
     ui.info("  - download once / offline: file:///srv/jenkins/atlassian-backup (a local clone)")
-    ui.info("  - pin a version:    set the ref below to e.g. refs/tags/v0.14.0")
+    ui.info("  - pin a version:    set the ref below to e.g. refs/tags/v1.3.3")
     cfg.jenkins_repo_url = ui.prompt("Repo URL (blank = built-in GitHub repo)",
                                      _pref(cfg.jenkins_repo_url))
     if cfg.jenkins_repo_url:
         cfg.jenkins_branch = ui.prompt(
-            "Branch / ref (e.g. */master, */main, or refs/tags/v0.14.0)",
+            "Branch / ref (e.g. */master, */main, or refs/tags/v1.3.3)",
             cfg.jenkins_branch or "*/master")
         if not cfg.jenkins_repo_url.lower().startswith("file:"):
             cfg.jenkins_repo_credentials_id = ui.prompt(
@@ -402,13 +445,13 @@ def do_configure(cfg: config.Config) -> None:
     cfg.storage_provider = (ui.prompt("Storage provider [local/gcs/s3/azure]",
                                       cfg.storage_provider or "local") or "local").lower()
     dest_hint = {
-        "local": "a folder on this machine (created if missing) — e.g. ./backups or D:\\backups",
-        "gcs":   "the GCS bucket NAME you created (no gs:// prefix) — e.g. acme-atlassian-backups",
-        "s3":    "the S3 bucket NAME you created — e.g. acme-atlassian-backups",
-        "azure": "the Blob container NAME you created — e.g. atlassian-backups",
+        "local": "a folder on this machine (created if missing) - e.g. ./backups or D:\\backups",
+        "gcs":   "the GCS bucket NAME you created (no gs:// prefix) - e.g. acme-atlassian-backups",
+        "s3":    "the S3 bucket NAME you created - e.g. acme-atlassian-backups",
+        "azure": "the Blob container NAME you created - e.g. atlassian-backups",
     }.get(cfg.storage_provider, "bucket / container / folder")
     if cfg.storage_provider != "local":
-        ui.info("The bucket/container must already exist — this tool uploads into it, "
+        ui.info("The bucket/container must already exist - this tool uploads into it, "
                 "it does not create it. Enter just the name, not a URL.")
     cfg.storage_dest = ui.prompt(f"Storage destination = {dest_hint}", _pref(cfg.storage_dest))
     if cfg.storage_provider == "gcs":
@@ -417,16 +460,16 @@ def do_configure(cfg: config.Config) -> None:
     elif cfg.storage_provider == "s3":
         ui.info("Leave endpoint blank for AWS; set it for R2 / B2 / MinIO / Spaces.")
         cfg.aws_access_key_id = ui.prompt("AWS access key id",
-                                          _pref(cfg.aws_access_key_id), secret=True)
+                                          cfg.aws_access_key_id, secret=True)
         cfg.aws_secret_access_key = ui.prompt("AWS secret access key",
-                                              _pref(cfg.aws_secret_access_key), secret=True)
+                                              cfg.aws_secret_access_key, secret=True)
         cfg.aws_default_region = ui.prompt("AWS region",
                                            _pref(cfg.aws_default_region) or "us-east-1")
         cfg.s3_endpoint_url = ui.prompt("S3 endpoint URL (blank for AWS)",
                                         _pref(cfg.s3_endpoint_url))
     elif cfg.storage_provider == "azure":
         cfg.azure_conn = ui.prompt("Azure Storage connection string",
-                                   _pref(cfg.azure_conn), secret=True)
+                                   cfg.azure_conn, secret=True)
     ui.info("Folder layout in storage (the filename already carries the date; "
             "retention is ~30 days):")
     ui.info("  year-month (2026/05/) [recommended]   year (2026/)   "
@@ -444,17 +487,18 @@ def do_configure(cfg: config.Config) -> None:
     cfg.notify_channels = ui.prompt("Notify channels (blank = none)", _pref(cfg.notify_channels))
     if any(h in cfg.notify_channels for h in WEBHOOK_CHANNEL_HINTS):
         cfg.notify_webhook_url = ui.prompt("Webhook URL (for slack/discord/teams/chat/webhook)",
-                                           _pref(cfg.notify_webhook_url), secret=True)
+                                           cfg.notify_webhook_url, secret=True)
     if "email" in cfg.notify_channels:
         cfg.smtp_host = ui.prompt("SMTP host", _pref(cfg.smtp_host))
         cfg.smtp_port = ui.prompt("SMTP port (465 = SSL, 587 = STARTTLS)", cfg.smtp_port or "587")
         cfg.smtp_user = ui.prompt("SMTP username", _pref(cfg.smtp_user))
-        cfg.smtp_password = ui.prompt("SMTP password", _pref(cfg.smtp_password), secret=True)
+        cfg.smtp_password = ui.prompt("SMTP password", cfg.smtp_password, secret=True)
         cfg.smtp_from = ui.prompt("From address", _pref(cfg.smtp_from))
         cfg.smtp_to = ui.prompt("To address(es), comma-separated", _pref(cfg.smtp_to))
 
+    config.activate(cfg)        # the SDKs and the mail sender read the environment
     ui.section("Save")
-    if ui.confirm("Save to .env?", default=True):
+    if ui.confirm(f"Save to {cfg.env_file}?", default=True):
         path = config.save_env(cfg)
         ui.ok(f"Saved {path} (chmod 600 where supported)")
     else:
@@ -468,11 +512,14 @@ def full_run(cfg: config.Config, out_dir: Path, archive_dir: Path,
     """Backup both → archive → upload → (notify). Returns process exit code."""
     status = "success"
     try:
-        errors = do_backup(cfg, ["jira", "confluence"], out_dir, archive_dir,
+        errors = do_backup(cfg, list(PRODUCTS), out_dir, archive_dir,
                            skip_existing=skip_existing, dry_run=dry_run)
         if errors:
             raise RuntimeError(f"backup failed: {', '.join(errors)}")
-        do_archive(cfg, out_dir, archive_dir, dry_run=dry_run, no_encrypt=no_encrypt)
+        if skip_existing and _nothing_new(list(PRODUCTS), out_dir, archive_dir):
+            ui.info("Nothing new to archive - today's backups are complete")
+        else:
+            do_archive(cfg, out_dir, archive_dir, dry_run=dry_run, no_encrypt=no_encrypt)
         do_upload(cfg, archive_dir, dry_run=dry_run)
     except Exception as exc:
         status = "failure"
@@ -487,7 +534,7 @@ def full_run(cfg: config.Config, out_dir: Path, archive_dir: Path,
 
 # ─────────────────────────── interactive menu ───────────────────────────
 
-def _safe(fn, *args, **kwargs) -> None:
+def _safe(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
     """Run a menu action, keeping the menu alive on any error."""
     try:
         fn(*args, **kwargs)
@@ -500,7 +547,8 @@ def _safe(fn, *args, **kwargs) -> None:
 
 
 def _menu_cleanup(out_dir: Path, archive_dir: Path) -> None:
-    raw = ui.prompt("Delete backups older than N days? (blank = only incomplete)", "")
+    ui.info(f"Removes unfinished archives and, once there is a complete one, all of {out_dir}.")
+    raw = ui.prompt("Also delete archives older than N days? (blank = no)", "")
     keep_days = int(raw) if raw.strip().isdigit() else None
     do_cleanup(out_dir, archive_dir, keep_days)
 
@@ -566,9 +614,30 @@ def menu(cfg: config.Config, out_dir: Path, archive_dir: Path) -> None:
 
 # ─────────────────────────── CLI ───────────────────────────
 
+def _product_list(value: str) -> list[str]:
+    """argparse type of --backup: product names in any letter case, or 'all'."""
+    names = {x.strip().lower() for x in value.split(",") if x.strip()}
+    unknown = sorted(names - {*PRODUCTS, "all"})
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(
+            f"{'unknown product ' + ', '.join(unknown) if unknown else 'no product given'} "
+            f"- choose from jira, confluence, all")
+    return [p for p in PRODUCTS if p in names or "all" in names]
+
+
+def _day_count(value: str) -> int:
+    """argparse type of --keep-days. A negative number would make every archive "old"."""
+    if not value.strip().isdecimal():
+        raise argparse.ArgumentTypeError(f"'{value}' is not a number of days")
+    return int(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Atlassian full-instance backup (menu + CLI)")
-    p.add_argument("--backup", metavar="LIST",
+    p = argparse.ArgumentParser(
+        description="Atlassian full-instance backup (menu + CLI)",
+        epilog="--backup, --archive, --upload and --notify can be combined and run in this "
+               "order; every other action runs on its own.")
+    p.add_argument("--backup", metavar="LIST", type=_product_list,
                    help="Comma list: jira,confluence (or 'all')")
     p.add_argument("--archive", action="store_true", help="Archive ./out into .7z")
     p.add_argument("--upload", action="store_true", help="Upload ./archive to storage")
@@ -578,11 +647,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--validate", action="store_true",
                    help="Verify the archive against its manifest (sha256)")
     p.add_argument("--cleanup", action="store_true",
-                   help="Remove incomplete (and, with --keep-days, old) local backups")
-    p.add_argument("--keep-days", type=int, default=None,
-                   help="With --cleanup: also delete backups older than N days")
+                   help="Remove unfinished archives and, once there is a complete one, every "
+                        "file in ./out; with --keep-days also old archives")
+    p.add_argument("--keep-days", type=_day_count, default=None, metavar="N",
+                   help="With --cleanup: also delete archives older than N days")
     p.add_argument("--dry-run", action="store_true",
-                   help="Preview steps without API calls / archiving / uploading")
+                   help="Preview steps without API calls / archiving / uploading / deleting")
     p.add_argument("--skip-existing", action="store_true",
                    help="Skip a product that already has a complete backup today")
     p.add_argument("--download-existing", action="store_true",
@@ -592,7 +662,8 @@ def build_parser() -> argparse.ArgumentParser:
                    default=None, help="7z compression level 0-9 (overrides config)")
     p.add_argument("--no-encrypt", action="store_true",
                    help="Create an unencrypted archive (ignore the archive password)")
-    p.add_argument("--test-connection", action="store_true", help="Test Jira+Confluence auth")
+    p.add_argument("--test-connection", action="store_true",
+                   help="Test access to Jira, Confluence and the storage")
     p.add_argument("--show-config", action="store_true", help="Print config (secrets masked)")
     p.add_argument("--configure", action="store_true", help="Guided .env setup")
     p.add_argument("--export-jenkins", action="store_true",
@@ -606,8 +677,28 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _refuse_dropped_flags(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Usage error for combinations of which only one part would run.
+
+    "--all --cleanup" used to clean up, take no backup and exit 0.
+    """
+    solo = [f for f in ("configure", "export_jenkins", "refresh_cookies", "show_config",
+                        "test_connection", "validate", "cleanup") if getattr(args, f)]
+    steps = [f for f in ("all", "backup", "archive", "upload", "notify") if getattr(args, f)]
+    if solo and len(solo) + len(steps) > 1:
+        flags = ", ".join(f"--{f.replace('_', '-')}" for f in steps + solo)
+        parser.error(f"{flags} cannot be combined - run them one after the other")
+    if args.dry_run and solo and solo[0] in ("configure", "export_jenkins", "refresh_cookies",
+                                             "test_connection"):
+        parser.error(f"--{solo[0].replace('_', '-')} has no --dry-run")
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _refuse_dropped_flags(parser, args)
+    if args.env_file and not args.env_file.exists() and not args.configure:
+        ui.warn(f"{args.env_file} does not exist - using environment variables only")
     cfg = config.load(args.env_file)
     if args.compression is not None:
         cfg.archive_compression = str(args.compression)
@@ -627,8 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         do_export_jenkins(cfg)
         return 0
     if args.refresh_cookies:
-        do_refresh_cookies(cfg)
-        return 0
+        return 0 if do_refresh_cookies(cfg) else 1
     if args.show_config:
         do_show(cfg)
         return 0
@@ -637,9 +727,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.validate:
         return 0 if do_validate(args.archive_dir) else 1
     if args.cleanup:
-        do_cleanup(args.out, args.archive_dir, args.keep_days)
+        do_cleanup(args.out, args.archive_dir, args.keep_days, dry_run=args.dry_run)
         return 0
     if args.all:
+        if args.backup and args.backup != list(PRODUCTS):
+            ui.warn("--backup is ignored: --all backs up Jira and Confluence")
         return full_run(cfg, args.out, args.archive_dir, do_notify_step=True,
                         build_url=args.build_url, dry_run=args.dry_run,
                         skip_existing=args.skip_existing, no_encrypt=args.no_encrypt)
@@ -648,14 +740,15 @@ def main(argv: list[str] | None = None) -> int:
     status = "success"
     try:
         if args.backup:
-            products = (["jira", "confluence"] if args.backup.strip() == "all"
-                        else [x.strip() for x in args.backup.split(",") if x.strip()])
-            errors = do_backup(cfg, products, args.out, args.archive_dir,
+            errors = do_backup(cfg, args.backup, args.out, args.archive_dir,
                                skip_existing=args.skip_existing, dry_run=args.dry_run,
                                download_existing=args.download_existing)
             if errors:
                 raise RuntimeError(f"backup failed: {', '.join(errors)}")
-        if args.archive:
+        if args.archive and args.backup and args.skip_existing and _nothing_new(
+                args.backup, args.out, args.archive_dir):
+            ui.info("Nothing new to archive - today's backups are complete")
+        elif args.archive:
             do_archive(cfg, args.out, args.archive_dir, dry_run=args.dry_run,
                        no_encrypt=args.no_encrypt)
         if args.upload:

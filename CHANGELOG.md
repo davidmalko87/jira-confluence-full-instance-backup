@@ -6,6 +6,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ---
 
+## [1.4.0] - 2026-12-26
+
+### Fixed
+- **A broken download is never shipped as a backup.** Exports download to `<name>.zip.part` and get their name only after a size and ZIP check; `--archive` checks again and refuses invalid files. A Jira download that broke off during the 48-hour cooldown used to be uploaded as a complete backup, with exit code 0. An unfinished `.7z` of a killed run is no longer uploaded either.
+- **Same-day rerun:** a finished export in `./out` made the next run fail with HTTP 416, or got the end of another export appended.
+- **`--cleanup --dry-run`** deleted files; it now only lists them. A negative `--keep-days` (it deleted every archive) is refused. If `--out` and `--archive-dir` are one folder, the finished archives stay.
+- **Combined archives** each keep a manifest (`<archive>.manifest.json`) instead of sharing one `manifest.json`, so `--cleanup` no longer deletes good older archives. An old `manifest.json` is still read, until its archive is replaced.
+- **Two runs in one folder** packed into the same file; if the second was faster, the archive was a corrupt mix that `--validate` accepted.
+- **Pasting a whole "Copy as cURL"** works. Only the first line was read; the next ones became the archive password, the compression level and so on. The cmd format works too, and cookies are saved or exported only if the required ones are there.
+- **Configure and `--refresh-cookies`** save to the `--env-file` in use, keep comments and unknown keys in it, and apply new values to the running session. Quotes, edge spaces and secrets containing `<` or `>` are no longer lost.
+- **Short outages** no longer end a run: while waiting for an export, 429/5xx answers and lost connections are sat out for about ten minutes; downloads use all their attempts, webhooks get three tries. `Retry-After` is respected.
+- **Jira:** a failed export ends the wait at once instead of after six hours. An HTTP 500 for an export that did start (JRACLOUD-94107) is recognised. A login page with HTTP 200 counts as expired cookies. A busy server or a timeout during the cooldown is an error, no longer "nothing to download".
+- **Confluence:** the log says when Atlassian's frequency limit means that the existing backup is downloaded. `POLL_TIMEOUT` applies, `SITE_CONFLUENCE` works without `/wiki`, and Test connections notices a rejected token.
+- **A missing cloud SDK or Azure connection string** no longer skips the other storage targets and the failure notification.
+- **Settings:** a blank or mistyped number means the default instead of a traceback, and so does a blank filename template, which named every file `.zip` or `.7z`. A typo in `PRODUCT_NAME_TEMPLATE`, or one name for both products, is found before the export is started. `BACKUP_DOWNLOAD_*` work in `.env`.
+- **Jenkins:** aborted builds (8-hour cap, stopped by hand) send the failure notification, `continue` keeps the build green for `ON_NO_BACKUP` and `ON_UPLOAD_FAILURE`, and the export carries `SMTP_PORT` and `SMTP_STARTTLS`.
+- **Storage:** Google Cloud uploads are retried and checksummed with SDK 2.x as well, Azure archives may exceed 195 GiB, and an interrupted copy to a `local` target leaves no cut-off archive.
+- **Also:** resuming a download needs free space only for the rest; "List local backups" shows per-product backups; `--all --skip-existing` with nothing new to archive succeeds; `--validate` reports unreadable manifests and unfinished archives; with the `ui` extra, prompts show their choices again.
+
+### Security
+- **The mail server's certificate is checked** before `SMTP_PASSWORD` is sent. An internal relay with a self-signed certificate needs the new setting `SMTP_TLS_VERIFY=false`.
+- **No secrets in messages:** webhook URLs, signed download URLs, tokens and cookies are removed from errors and logs. `--show-config` hides short secrets completely.
+- **Jira session cookies** go to the Atlassian site only, not to the media host a download is redirected to.
+
+### Changed
+- **Flags that silently dropped each other are refused** (exit code 2), e.g. `--all --cleanup`, which took no backup. Run them one after the other. `--backup` refuses unknown names and accepts any letter case.
+- **Exit code 1 instead of a wrong 0** when the existing Jira backup cannot be downloaded or does not finish in time, when `./out` holds an invalid export, and for `--refresh-cookies` without valid cookies.
+- Console output is plain ASCII.
+- CI runs on Python 3.10 to 3.15, the lint rules are named in `pyproject.toml`, and building needs setuptools 77.0.3 or newer.
+
+---
+
 ## [1.3.3] - 2026-10-18
 
 ### Changed
@@ -328,26 +360,15 @@ First stable release. The full **backup → restore round-trip is now verified e
 - **Connection test** with Jira session-token (JWT) expiry warning.
 - `rich`-optional, ASCII-safe console output (safe on legacy Windows consoles).
 
-[0.13.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.13.0
-[0.12.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.12.1
-[0.12.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.12.0
+[1.4.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.4.0
+[1.3.3]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.3.3
+[1.3.2]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.3.2
+[1.3.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.3.1
+[1.0.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.0.0
+[0.14.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.14.1
 [0.11.2]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.11.2
-[0.11.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.11.1
-[0.11.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.11.0
-[0.10.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.10.1
-[0.10.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.10.0
-[0.9.4]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.9.4
-[0.9.3]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.9.3
-[0.9.2]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.9.2
-[0.9.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.9.1
 [0.9.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.9.0
-[0.8.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.8.0
-[0.7.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.7.0
-[0.6.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.6.0
-[0.5.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.5.1
 [0.5.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.5.0
-[0.4.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.4.0
 [0.3.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.3.0
 [0.2.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.2.0
-[0.1.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.1.1
 [0.1.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.1.0

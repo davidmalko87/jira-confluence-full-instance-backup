@@ -15,8 +15,9 @@ itself is **manual**, through Atlassian's import UI — this tool does not resto
 ## 1. Get the raw Atlassian file out of the archive
 
 Each product is stored as `<product>-<date>.7z`, which simply *wraps* the
-original Atlassian `.zip` (byte-for-byte; its `<product>-<date>.manifest.json` —
-`manifest.json` in combined mode — records its sha256). Download the `.7z` from
+original Atlassian `.zip` (byte-for-byte; its `<product>-<date>.manifest.json`
+records its sha256 — in combined mode `atlassian-backup-<date>.manifest.json`, or
+`manifest.json` for archives made by version 1.3.3 or older). Download the `.7z` from
 your storage and extract it:
 
 ```bash

@@ -7,6 +7,8 @@ mid-write and leaving a truncated backup. Called right after the download's
 Content-Length is known, before any bytes are written.
 
 The floor for the unknown-size case is MIN_FREE_DISK_MB (env, default 500).
+
+Author: David Malko. Version: see backup.__version__ (history: CHANGELOG.md).
 """
 import os
 import shutil
@@ -30,7 +32,7 @@ def _floor_bytes() -> int:
 
 def precheck(target_dir: Path, needed_bytes: int = 0) -> None:
     """
-    Check free space in `target_dir` before writing ~`needed_bytes` (0 = unknown).
+    Check free space in `target_dir` before writing ~`needed_bytes` more (0 = unknown).
 
     Raises RuntimeError when it definitely won't fit (free < needed); warns when
     it's tight (below MIN_FREE_DISK_MB, or under 2x the known download size — the
@@ -45,7 +47,7 @@ def precheck(target_dir: Path, needed_bytes: int = 0) -> None:
     if needed_bytes and free < needed_bytes:
         raise RuntimeError(
             f"Not enough free disk in {target_dir}: need ~{_mb(needed_bytes)}, "
-            f"only {_mb(free)} free (set MIN_FREE_DISK_MB or free up space)")
+            f"only {_mb(free)} free - free up space, or use a bigger disk (--out)")
 
     if free < _floor_bytes() or (needed_bytes and free < needed_bytes * 2):
         extra = f" (incoming ~{_mb(needed_bytes)})" if needed_bytes else ""

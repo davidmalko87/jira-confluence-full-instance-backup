@@ -26,6 +26,8 @@ This project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH
    ### Fixed
    - Short description of the change.
    ```
+   and its link at the end of the file:
+   `[0.1.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v0.1.1`
 
 Both files must be updated together in the same commit as the change that
 warrants the bump.
@@ -66,10 +68,9 @@ approve the `pypi` environment.
 ## Development
 
 ```bash
-pip install -r requirements.txt        # core (requests, py7zr)
+pip install -e ".[dev]"                # core (requests, py7zr) + ruff and pytest, as in CI
 pip install -r requirements-ui.txt     # optional: rich (nicer menu output)
-pip install ruff pytest                # same tools as CI
-ruff check .
+ruff check .                           # rules: [tool.ruff.lint] in pyproject.toml
 pytest -q
 python -m backup --help
 python main.py --help
@@ -84,6 +85,12 @@ python main.py --help
   go in their own `requirements-<provider>.txt` and import lazily.
 - **ASCII-only console output.** `rich` is optional and used for color only;
   never emit non-ASCII glyphs (they crash the legacy Windows console).
+  `tests/test_source_rules.py` checks this.
+- **No secrets in messages.** Text that comes from outside (response bodies,
+  redirect targets, exceptions) goes through `ui.redact()` before it is printed;
+  the `ui.*` functions do that themselves.
+- **Tests are offline.** `tests/conftest.py` has a local web server and fakes of
+  the Jira and Confluence endpoints; cloud SDKs are replaced by fake modules.
 - **Jira auth uses a browser UI session** (cookies + headers). Do **not** switch
   it to API-token Basic auth — Atlassian gates that endpoint and returns
   `403 "This feature is only accessible from the UI."` See the README
@@ -100,9 +107,9 @@ Backup modules run by the Jenkinsfile (`python -m backup.jira` / `backup.conflue
 - `2` — human action needed (refresh cookies, fix credentials)
 - `3` — Jira cooldown / nothing downloaded (the Jenkinsfile's `cooldown` outcome)
 
-The `jira-confluence-backup` console script currently returns only `0` (success,
-including a cooldown skip) or `1` (any failure), plus argparse's `2` for a usage
-error.
+The `jira-confluence-backup` console script returns only `0` (success, including a
+cooldown skip) or `1` (any failure), plus `2` for a usage error (argparse, and flags
+that cannot be combined).
 
 ---
 
@@ -110,7 +117,8 @@ error.
 
 - **Storage backend:** add a function to the `BACKENDS` registry in
   `backup/upload.py` and a `requirements-<provider>.txt`. Keep the SDK import
-  lazy so it stays optional.
+  lazy so it stays optional, and raise on errors instead of exiting: the other
+  targets and the notification still have to run.
 - **Notification channel:** add a renderer to the `CHANNELS` registry in
   `backup/notify.py`. Webhook-based channels need no new dependency; email uses
   the stdlib.
