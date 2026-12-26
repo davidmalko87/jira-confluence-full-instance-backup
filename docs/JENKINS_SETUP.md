@@ -70,7 +70,7 @@ The pipeline binds **only** the credentials your configuration needs. IDs
 | `aws-secret-access-key` | Secret text | `STORAGE_PROVIDER=s3` | IAM secret access key |
 | `azure-storage-connection-string` | Secret text | `STORAGE_PROVIDER=azure` | Storage account connection string |
 | `notify-webhook-url` | Secret text | chat/webhook channels | Incoming-webhook URL (Slack/Discord/Teams/Google Chat) |
-| `smtp-host` / `smtp-from` / `smtp-to` / `smtp-user` / `smtp-password` | Secret text | `email` channel | SMTP server settings |
+| `smtp-host` / `smtp-from` / `smtp-to` / `smtp-user` / `smtp-password` | Secret text | `email` channel | SMTP server settings (port, STARTTLS and certificate check are [global env vars](#4b-configure-the-pipeline-environment)) |
 
 ### Getting the Jira cookie blob
 
@@ -183,6 +183,9 @@ Global properties → Environment variables**:
 | `STORAGE_DEST` | `<YOUR_BUCKET>` — bucket / container, or for `local` an absolute directory on the agent outside the job workspace |
 | `S3_ENDPOINT_URL` | only for R2 / B2 / MinIO / Spaces |
 | `NOTIFY_CHANNELS` | `google-chat` (comma list, or empty) |
+| `SMTP_PORT` | `email` channel only: `587` (default) or `465` for implicit SSL |
+| `SMTP_STARTTLS` | `email` channel only: `true` (default); `false` for a relay without TLS |
+| `SMTP_TLS_VERIFY` | `email` channel only: `true` (default); `false` accepts any certificate, for an internal relay with a self-signed one |
 | `PRODUCT_NAME_TEMPLATE` / `ARCHIVE_NAME_TEMPLATE` | `{product}-{date}` / `atlassian-backup-{date}` |
 | `ARCHIVE_COMPRESSION` | `5` |
 
@@ -262,6 +265,13 @@ The pipeline assembles the underlying `STORAGE_PROVIDER` / `STORAGE_DEST` /
 `NOTIFY_CHANNELS` values from the ticked boxes at build time. The export creates
 the credentials for every provider you had configured.
 
+**Time limits:** the build as a whole is capped at **8 hours** (`timeout` in the
+`Jenkinsfile`), while `POLL_TIMEOUT` (default 6 h) applies to Jira and Confluence
+separately. The two waits plus download, archive and upload must fit into the cap:
+lower `POLL_TIMEOUT`, or raise the cap in your copy of the `Jenkinsfile`, if your
+exports take that long. A build that runs into the cap, or is stopped by hand, is
+ABORTED — no archive, no upload — and sends the failure notification.
+
 ### Failure policy — you control what stops the build
 
 The Jira and Confluence stages are **independent**: each backup module exits with
@@ -274,8 +284,8 @@ a code identifying its outcome, and the pipeline applies your chosen
 |------|---------|---------|
 | 0 | success | a backup was produced |
 | 2 | credentials | cookies / API token rejected — needs a human |
-| 3 | cooldown / no-backup | 48h cooldown, nothing downloaded |
-| 1 | error / timeout | network, schema, download, or timeout |
+| 3 | cooldown / no-backup | 48h cooldown, and no existing backup to download (none, or expired) |
+| 1 | error / timeout | network, schema, download, or timeout — also when the existing backup is there but its download fails |
 
 **Presets** (`FAILURE_POLICY` build parameter / global env var):
 
@@ -341,7 +351,7 @@ fails: every notification warns when the cookie is within 7 days of expiry.
 Fastest refresh (validated):
 
 1. `jira-confluence-backup --refresh-cookies` (or menu → **Refresh cookies**; from a clone, `python main.py --refresh-cookies`).
-2. Paste a fresh **Copy as cURL** (see [Getting the Jira cookie blob](#getting-the-jira-cookie-blob)). It's validated (and optionally live-tested) and saved to `.env`.
+2. Paste a fresh **Copy as cURL** (see [Getting the Jira cookie blob](#getting-the-jira-cookie-blob)). It's validated (and optionally live-tested) and saved to `.env` (or the `--env-file` you name). Without a valid set of cookies nothing is saved or written, and the exit code is 1.
 3. It writes `update-jira-cookies.groovy` — paste it into **Manage Jenkins → Script Console → Run** to update only the `jira-cookies` credential. Delete the file afterward.
 
 Or update it by hand: Manage Jenkins → Credentials → `jira-cookies` → Update.
@@ -487,7 +497,7 @@ If Jira returns `403`, the tool prints the response body. Two cases:
 
 - **"only accessible from the UI"** → Atlassian's UI-only gate rejected the
   request. The Jira stage reports this as
-  `Cookie auth rejected — cookies likely expired` and exits 2, while Test
+  `Cookie auth rejected - cookies likely expired` and exits 2, while Test
   connections calls the same body "not a cookie problem". Most often the session has expired; otherwise the request didn't
   look browser-like enough. Either way, re-grab a real logged-in request's
   **Copy as cURL** and refresh the cookie blob.

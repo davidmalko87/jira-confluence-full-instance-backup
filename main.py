@@ -3,6 +3,8 @@
 
 The real entrypoint lives in the package at `backup/cli.py` (also exposed as the
 `jira-confluence-backup` console script and via `python -m backup`).
+
+Author: David Malko. Version: see backup.__version__ (history: CHANGELOG.md).
 """
 import sys
 

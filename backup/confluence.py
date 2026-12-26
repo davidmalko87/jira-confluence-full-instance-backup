@@ -19,18 +19,23 @@ OBM response shape (getprogress):
 }
 
 A 406 on runbackup is cosmetic — the backup actually starts. Treat as success.
+The exception is a 406 whose text says "Backup frequency is limited": no new backup
+starts then, and getprogress describes the most recent existing one.
 14-day Filestore retention applies once the file appears.
+
+Author: David Malko. Version: see backup.__version__ (history: CHANGELOG.md).
 """
 import argparse
 import base64
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import requests
 
-from . import manifest, naming, transfer, ui
+from . import config, manifest, naming, transfer, ui
 
 
 # A browser-like UA + explicit JSON Accept: some Atlassian Cloud endpoints return
@@ -48,12 +53,24 @@ def basic_auth_header(email: str, token: str) -> str:
     return "Basic " + base64.b64encode(raw).decode("ascii")
 
 
+def _wiki_root(site: str) -> str:
+    """The Confluence root ending in /wiki, however SITE_CONFLUENCE is written."""
+    base = site.strip().rstrip("/")
+    return base if base.endswith("/wiki") else f"{base}/wiki"
+
+
+def _snippet(resp: requests.Response) -> str:
+    """The start of a response body on one line, for messages."""
+    return ui.redact(" ".join((resp.text or "").split())[:200]) or "(empty body)"
+
+
 def trigger_backup(site: str, auth_header: str) -> dict:
     """
     POST /wiki/rest/obm/1.0/runbackup
-    A 406 here is cosmetic — backup starts anyway.
+    A 406 here is cosmetic — backup starts anyway — unless its text names the
+    frequency limit; then the result is {"existing": True}.
     """
-    url = f"{site}/rest/obm/1.0/runbackup"
+    url = f"{_wiki_root(site)}/rest/obm/1.0/runbackup"
     headers = {
         "Authorization": auth_header,
         "Accept": "application/json",
@@ -63,10 +80,16 @@ def trigger_backup(site: str, auth_header: str) -> dict:
     }
     body = {"cbAttachments": True, "exportToCloud": True}
 
-    resp = requests.post(url, headers=headers, json=body, timeout=60)
-    print(f"[DEBUG] Confluence runbackup -> HTTP {resp.status_code}: "
-          f"{' '.join((resp.text or '').split())[:200] or '(empty body)'}")
+    # Only a 429 is repeated: after any other error the backup may already be running.
+    resp = transfer.request_with_retry("post", url, attempts=4, wait=30, statuses=(429,),
+                                       on_connection_error=False,
+                                       headers=headers, json=body, timeout=60)
+    print(f"[DEBUG] Confluence runbackup -> HTTP {resp.status_code}: {_snippet(resp)}")
 
+    if resp.status_code in (406, 412) and "frequency" in resp.text.lower():
+        ui.warn(f"Confluence did not start a new backup: {_snippet(resp)}")
+        ui.warn("Downloading the most recent existing Confluence backup instead")
+        return {"existing": True}
     if resp.status_code == 406:
         print("[INFO] runbackup returned 406 (cosmetic, backup started anyway)")
         return {}
@@ -75,18 +98,19 @@ def trigger_backup(site: str, auth_header: str) -> dict:
     # (matches Jira's credentials exit code so the pipeline policy treats both
     # the same way).
     if resp.status_code in (401, 403):
-        print(f"[ERROR] Confluence auth rejected (HTTP {resp.status_code}) — check "
-              f"ATL_EMAIL / ATL_TOKEN: {resp.text}", file=sys.stderr)
+        print(f"[ERROR] Confluence auth rejected (HTTP {resp.status_code}) - check "
+              f"ATL_EMAIL / ATL_TOKEN: {_snippet(resp)}", file=sys.stderr)
         sys.exit(2)
 
     if resp.status_code >= 400:
-        print(f"[ERROR] runbackup {resp.status_code}: {resp.text}", file=sys.stderr)
+        print(f"[ERROR] runbackup {resp.status_code}: {_snippet(resp)}", file=sys.stderr)
         resp.raise_for_status()
 
     try:
-        return resp.json()
+        data = resp.json()
     except ValueError:
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def poll_progress(site: str, auth_header: str,
@@ -95,7 +119,7 @@ def poll_progress(site: str, auth_header: str,
     GET /wiki/rest/obm/1.0/getprogress
     Completion when currentStatus contains 'completed' / file ready.
     """
-    url = f"{site}/rest/obm/1.0/getprogress"
+    url = f"{_wiki_root(site)}/rest/obm/1.0/getprogress"
     headers = {
         "Authorization": auth_header,
         "Accept": "application/json",
@@ -110,10 +134,12 @@ def poll_progress(site: str, auth_header: str,
 
     while time.time() < deadline:
         poll_count += 1
-        resp = requests.get(url, headers=headers, timeout=60)
+        resp = transfer.request_with_retry(
+            "get", url, attempts=transfer.POLL_ATTEMPTS, wait=interval_sec, deadline=deadline,
+            headers=headers, timeout=60)
         if resp.status_code in (401, 403):
             print(f"[ERROR] Confluence getprogress auth rejected (HTTP "
-                  f"{resp.status_code}) — check ATL_EMAIL / ATL_TOKEN", file=sys.stderr)
+                  f"{resp.status_code}) - check ATL_EMAIL / ATL_TOKEN", file=sys.stderr)
             sys.exit(2)
         resp.raise_for_status()
 
@@ -123,23 +149,25 @@ def poll_progress(site: str, auth_header: str,
         try:
             data = resp.json()
         except ValueError:
+            data = None
+        if not isinstance(data, dict):
             nonjson_streak += 1
-            snippet = " ".join((resp.text or "").split())[:200] or "(empty body)"
+            snippet = _snippet(resp)
             ui.warn(f"[poll {poll_count}] getprogress returned non-JSON "
                     f"(HTTP {resp.status_code}, {nonjson_streak}/{max_nonjson}): {snippet}")
             if nonjson_streak >= max_nonjson:
                 raise RuntimeError(
                     f"Confluence getprogress kept returning non-JSON (HTTP "
                     f"{resp.status_code}): {snippet}. The OBM backup likely didn't "
-                    f"start — verify ATL_EMAIL/ATL_TOKEN belong to an admin and that "
+                    f"start - verify ATL_EMAIL/ATL_TOKEN belong to an admin and that "
                     f"backups are permitted on this Confluence instance.")
             time.sleep(interval_sec)
             continue
         nonjson_streak = 0
 
-        current_status = (data.get("currentStatus") or "").lower()
-        file_name = data.get("fileName", "")
-        size = data.get("size", 0)
+        current_status = str(data.get("currentStatus") or "").lower()
+        file_name = data.get("fileName") or ""
+        size = data.get("size") or 0
         pct = data.get("alternativePercentage", "0%")
 
         ui.info(f"[poll {poll_count}] status='{current_status}' "
@@ -149,15 +177,16 @@ def poll_progress(site: str, auth_header: str,
         if file_name and ("complete" in current_status or "success" in current_status):
             return data
 
-        # Fallback: fileName present + size > 0 + no error
-        if file_name and size > 0 and "error" not in current_status:
-            return data
-
-        # Genuine backup-side failure — fail fast instead of polling for hours.
-        if not file_name and ("error" in current_status or "fail" in current_status):
+        # Genuine backup-side failure — fail fast instead of polling for hours (or
+        # taking the file of an earlier backup that is still listed).
+        if "error" in current_status or "fail" in current_status:
             raise RuntimeError(
                 f"Confluence backup reported a failure status: '{current_status}' "
-                f"(full response: {data})")
+                f"(full response: {ui.redact(data)})")
+
+        # Fallback: fileName present + size > 0 + no error
+        if file_name and isinstance(size, (int, float)) and size > 0:
+            return data
 
         time.sleep(interval_sec)
 
@@ -165,17 +194,14 @@ def poll_progress(site: str, auth_header: str,
 
 
 def download_backup(site: str, auth_header: str, file_name: str,
-                    out_path: Path, show_progress: bool = False) -> int:
+                    out_path: Path, show_progress: bool = False,
+                    check: Callable[[Path], None] | None = None) -> int:
     """
     GET /wiki/download/temp/filestore/{file_name}
-    Streams to disk. Returns bytes written.
+    Streams to disk; `check` can reject the file before it gets its name.
+    Returns bytes written.
     """
-    # site already includes /wiki — strip and reconstruct the download path
-    base = site.rstrip("/")
-    if base.endswith("/wiki"):
-        base = base[: -len("/wiki")]
-
-    url = f"{base}/wiki/download/temp/filestore/{file_name}"
+    url = f"{_wiki_root(site)}/download/temp/filestore/{file_name}"
     headers = {
         "Authorization": auth_header,
         "User-Agent": USER_AGENT,
@@ -184,7 +210,7 @@ def download_backup(site: str, auth_header: str, file_name: str,
     # Resilient streaming with resume + retry on mid-stream drops; the disk
     # pre-check runs inside, once the response size is known.
     return transfer.resilient_download(
-        url, out_path, headers=headers, show_progress=show_progress,
+        url, out_path, headers=headers, show_progress=show_progress, check=check,
     )
 
 
@@ -192,22 +218,25 @@ def test_connection(site: str, email: str, token: str) -> tuple[bool, str]:
     """Non-exiting check: API token can authenticate against the site."""
     if not email or not token:
         return False, "ATL_EMAIL / ATL_TOKEN not set"
-    base = site.rstrip("/")
-    url = f"{base}/rest/api/user/current" if base.endswith("/wiki") \
-        else f"{base}/wiki/rest/api/user/current"
+    url = f"{_wiki_root(site)}/rest/api/user/current"
     try:
         resp = requests.get(url, headers={"Authorization": basic_auth_header(email, token),
                                           "User-Agent": USER_AGENT}, timeout=30)
     except requests.RequestException as exc:
-        return False, f"Request failed: {exc}"
+        return False, f"Request failed: {ui.redact(exc)}"
     if resp.status_code == 200:
         try:
-            who = resp.json().get("publicName") or resp.json().get("displayName") or email
+            user = resp.json()
         except ValueError:
-            who = email
+            user = None
+        if not isinstance(user, dict):
+            return False, "HTTP 200, but a web page instead of the user - check email/token"
+        if user.get("type") == "anonymous":
+            return False, "Confluence answers as to an anonymous visitor - check email/token"
+        who = user.get("publicName") or user.get("displayName") or email
         return True, f"Confluence token valid (as {who})"
     if resp.status_code in (401, 403):
-        return False, f"Auth rejected (HTTP {resp.status_code}) — check email/token"
+        return False, f"Auth rejected (HTTP {resp.status_code}) - check email/token"
     return False, f"Unexpected HTTP {resp.status_code}"
 
 
@@ -216,36 +245,35 @@ def run_backup(site: str, email: str, token: str, out_dir: Path,
                poll_timeout: int = 21600) -> Path:
     """Full trigger→poll→download flow. Returns the downloaded .zip path."""
     auth_header = basic_auth_header(email, token)
+    # A bad template must show before the trigger, not after hours of waiting.
+    naming.check_export_name(name_template, "confluence", out_dir, site=site)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ui.info(f"Triggering Confluence backup on {site}")
-    trigger_backup(site, auth_header)
+    label = " (existing)" if trigger_backup(site, auth_header).get("existing") else ""
 
     ui.info("Polling progress")
     final = poll_progress(site, auth_header, timeout_sec=poll_timeout)
 
     file_name = final.get("fileName")
     if not file_name:
-        raise RuntimeError(f"No fileName in completion response: {final}")
+        raise RuntimeError(f"No fileName in completion response: {ui.redact(final)}")
 
     out_path = out_dir / naming.render_name(name_template, "confluence",
                                             ext=".zip", site=site)
-    size = download_backup(site, auth_header, file_name, out_path, show_progress=True)
-    ok, msg = manifest.verify_export(out_path, "confluence")
-    if not ok:
-        raise RuntimeError(f"Downloaded Confluence backup is invalid: {msg}")
-    (ui.warn if msg.startswith("WARNING") else ui.ok)(f"Confluence export check: {msg}")
-    ui.ok(f"Confluence backup: {out_path} ({size / (1024 * 1024):.1f} MB)")
+    size = download_backup(site, auth_header, file_name, out_path, show_progress=True,
+                           check=lambda path: manifest.check_export(path, "confluence"))
+    ui.ok(f"Confluence backup{label}: {out_path} ({size / (1024 * 1024):.1f} MB)")
     return out_path
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--site", required=True,
                         help="Confluence root, e.g. https://<YOUR_SITE>.atlassian.net/wiki")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--poll-timeout", type=int,
-                        default=int(os.environ.get("POLL_TIMEOUT", "21600")),
+                        default=config.env_int("POLL_TIMEOUT", 21600),
                         help="Max seconds to wait for backup to complete "
                              "(default 21600 = 6h; env: POLL_TIMEOUT)")
     parser.add_argument("--name-template",
@@ -266,8 +294,8 @@ def main():
                    name_template=args.name_template, poll_timeout=args.poll_timeout)
     except TimeoutError as exc:
         sys.exit(f"Timed out waiting for backup: {exc}")          # exit 1
-    except (RuntimeError, ValueError, requests.RequestException) as exc:
-        sys.exit(str(exc))                                        # exit 1
+    except (RuntimeError, ValueError, OSError) as exc:            # OSError: requests, disk
+        sys.exit(ui.redact(exc))                                  # exit 1
 
 
 if __name__ == "__main__":

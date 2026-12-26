@@ -42,7 +42,7 @@ For per-project Jira backup/restore, see the sibling project [`jira-project-back
 | Feature | Description |
 |---|---|
 | **Full-instance backup** | Jira (all projects, attachments, avatars, logos) + Confluence (all spaces, attachments) in one run |
-| **Resilient downloads** | Large exports **resume** (HTTP `Range`) and retry on mid-stream connection drops — a dropped connection no longer loses the whole file |
+| **Resilient downloads** | Large exports **resume** (HTTP `Range`) and retry on mid-stream connection drops — a dropped connection no longer loses the whole file. Until it is complete and verified, a download is only a `.part` file, which nothing archives or uploads |
 | **Run anywhere** | Interactive **menu** for VMs/manual use **and** **CLI flags** for Jenkins/cron — same codebase; the `Jenkinsfile` runs on **Linux and Windows** agents |
 | **One-paste Jenkins setup** | Export a Script Console script from your config that creates all credentials + the pipeline job — no manual credential forms |
 | **Pluggable storage** | **GCS · AWS S3 / S3-compatible (R2, B2, MinIO, Spaces) · Azure Blob · local** — pick one flag; only that SDK is needed |
@@ -94,7 +94,7 @@ python main.py --help                    # same flags as jira-confluence-backup
 
 Requirements: **Python 3.10+ only** — archiving is pure-Python (py7zr), so no 7-Zip binary is needed.
 
-> **Where files live:** everything is relative to the folder you run `jira-confluence-backup` from (pip install or clone alike): `.env` is read from there (or from `--env-file PATH`; `--configure` / `--refresh-cookies` still save `./.env`), downloads go to `./out`, archives + manifests to `./archive` (override with `--out` / `--archive-dir`), and the generated `.groovy` files and a relative `local` `STORAGE_DEST` (e.g. `./backups`) land there too. Nothing is written to your home directory or the install location, and there is no log file — output goes to the console. `out/` and `archive/` are not emptied between runs and `--archive` / `--upload` process every file in them (older archives get re-uploaded under the current date folder), so run scheduled jobs from a dedicated folder (`cd /srv/atlassian-backup && jira-confluence-backup --all`) and empty both once a run has uploaded.
+> **Where files live:** everything is relative to the folder you run `jira-confluence-backup` from (pip install or clone alike): `.env` is read from there (or from `--env-file PATH`; `--configure` / `--refresh-cookies` save to the same file), downloads go to `./out`, archives + manifests to `./archive` (override with `--out` / `--archive-dir`), and the generated `.groovy` files and a relative `local` `STORAGE_DEST` (e.g. `./backups`) land there too. Nothing is written to your home directory or the install location, and there is no log file — output goes to the console. `out/` and `archive/` are not emptied between runs and `--archive` / `--upload` process every file in them (older archives get re-uploaded under the current date folder), so run scheduled jobs from a dedicated folder (`cd /srv/atlassian-backup && jira-confluence-backup --all`) and empty both once a run has uploaded. Only one run at a time should use a folder.
 
 ### Running in CI / containers
 
@@ -102,8 +102,8 @@ Backups run in a **bare `python:3.x` container** — no system packages:
 
 - Install just the package with your cloud SDK extra, e.g. `pip install "jira-confluence-full-instance-backup[gcs]"` — or, from a clone, `pip install -r requirements.txt` plus `requirements-<provider>.txt`. **Archiving is pure-Python** (py7zr) — **no 7-Zip binary** required.
 - A `'…/.cache/pip' is not writable` warning under a non-root container uid is harmless — pip disables its cache and installs anyway.
-- **Disk:** peak workspace ≈ the raw exports **+** their archives — roughly **2× the export size**; size the volume accordingly.
-- **CPU:** downloads are network-bound, but TLS and py7zr packing are **CPU-bound**. A hard CPU cap noticeably slows the **Archive** step, and can stretch downloads long enough to trigger mid-stream drops — which the resumable downloader now survives (tunable via `BACKUP_DOWNLOAD_*`, set as real environment variables). If archive time matters, give that stage more CPU or lower `ARCHIVE_COMPRESSION`.
+- **Disk:** peak workspace ≈ the raw exports **+** their archives — roughly **2× the export size**; size the volume accordingly. A rerun on the same day keeps the finished export until the new download is complete.
+- **CPU:** downloads are network-bound, but TLS and py7zr packing are **CPU-bound**. A hard CPU cap noticeably slows the **Archive** step, and can stretch downloads long enough to trigger mid-stream drops — which the resumable downloader now survives (tunable via `BACKUP_DOWNLOAD_*`). If archive time matters, give that stage more CPU or lower `ARCHIVE_COMPRESSION`.
 
 ---
 
@@ -126,7 +126,7 @@ curl -o .env https://raw.githubusercontent.com/davidmalko87/jira-confluence-full
 ```
 
 > **Hidden input is intentional.** When entering secrets (API token, cookie blob, passwords),
-> nothing is echoed to the screen — the prompt shows `[input hidden — paste, then Enter]`. Paste
+> nothing is echoed to the screen — the prompt shows `[input hidden - paste, then Enter]`. Paste
 > and press Enter; the tool confirms back (e.g. *"captured 5 cookie(s); required present"*) so
 > you know it registered, without ever displaying the value. Use **Test connections** to verify.
 
@@ -184,12 +184,15 @@ jira-confluence-backup --archive --compression 9 --no-encrypt
 jira-confluence-backup --test-connection                    # exit 0 only if Jira, Confluence and storage all pass
 jira-confluence-backup --validate                           # check the archive(s) against their manifest(s)
 jira-confluence-backup --cleanup --keep-days 28             # prune local backups (see Integrity & housekeeping)
+jira-confluence-backup --cleanup --keep-days 28 --dry-run   # only list what that would delete
 ```
+
+For a scheduled job chain them, so that the cleanup runs only after a successful backup: `jira-confluence-backup --all && jira-confluence-backup --cleanup --keep-days 28`.
 
 **CLI — configuration & Jenkins:**
 
 ```bash
-jira-confluence-backup --configure                          # guided setup, saves ./.env
+jira-confluence-backup --configure                          # guided setup, saves ./.env (or --env-file)
 jira-confluence-backup --show-config                        # print the config, secrets masked
 jira-confluence-backup --refresh-cookies                    # paste a fresh cURL -> ./.env + update-jira-cookies.groovy
 jira-confluence-backup --export-jenkins                     # write jenkins-setup.groovy (credentials + job)
@@ -197,18 +200,20 @@ jira-confluence-backup --export-jenkins                     # write jenkins-setu
 
 | Modifier | Effect |
 |---|---|
-| `--dry-run` | Preview the flow without API calls, archiving or uploads |
+| `--dry-run` | Preview the flow without API calls, archiving, uploads or deletions |
 | `--skip-existing` | Skip a product that already has a complete backup today |
 | `--download-existing` | Jira: fetch the latest existing backup instead of triggering one — only with `--backup jira` (ignored by `--all`) |
 | `--compression 0-9` / `--no-encrypt` | Override `ARCHIVE_COMPRESSION` / write an unencrypted `.7z` |
 | `--keep-days N` | With `--cleanup`: also delete local archive files older than N days |
 | `--out DIR` / `--archive-dir DIR` | Download / archive folders (default `./out` / `./archive`) |
-| `--env-file PATH` | Read config from `PATH` instead of `./.env` |
+| `--env-file PATH` | Use `PATH` instead of `./.env` (read, and saved to by `--configure` / `--refresh-cookies`) |
 | `--build-url URL` | Build link included in notifications |
 
 Modifiers need an action flag (`--all`, `--backup`, `--archive`, `--upload`, `--notify`, `--validate`, `--cleanup`, …) — on their own they open the interactive menu, which needs a terminal (so not under cron).
 
-> Console output uses plain `[INFO]/[OK]` tags (no emoji) by default and never crashes a legacy Windows console; a few messages contain `—` / `→`, which an old code-page console may show garbled. Install the `ui` extra for colored output and progress bars.
+`--backup`, `--archive`, `--upload` and `--notify` can be combined; `--all` stands for all four. Every other action flag runs on its own: a combination such as `--all --cleanup` is a usage error (exit 2), and so is an unknown name in `--backup`.
+
+> Console output is plain ASCII with `[INFO]/[OK]` tags (no emoji), safe on a legacy Windows console. Install the `ui` extra for colored output and progress bars.
 
 ---
 
@@ -253,12 +258,12 @@ Set `STORAGE_PROVIDER` + `STORAGE_DEST` (environment or `.env`; the low-level `p
 
 ## Notification channels
 
-`NOTIFY_CHANNELS` is a comma list — pick any. One report is built and rendered per channel; a failed channel is logged but never blocks the rest.
+`NOTIFY_CHANNELS` is a comma list — pick any. One report is built and rendered per channel; a webhook that is busy or unreachable gets up to three tries, and a failed channel is logged but never blocks the rest.
 
 | Channel | Needs | Notes |
 |---|---|---|
 | `slack` / `discord` / `teams` / `google-chat` | `NOTIFY_WEBHOOK_URL` | platform-specific incoming webhook |
-| `email` | `SMTP_*` | stdlib SMTP; port 465 → SSL, else STARTTLS |
+| `email` | `SMTP_*` | stdlib SMTP; port 465 → SSL, else STARTTLS. The server's certificate is checked; for an internal relay with a self-signed one set `SMTP_TLS_VERIFY=false` |
 | `webhook` | `NOTIFY_WEBHOOK_URL` | raw JSON POST (PagerDuty / Opsgenie / your API) |
 
 > **Email tip:** use your provider's real SMTP host (e.g. `smtp.gmail.com`, `smtp.office365.com`) — a wrong host shows up as a connection timeout — and an **App Password** for Gmail or MFA-enabled Microsoft 365. Settings table + fixes in [TROUBLESHOOTING](https://github.com/davidmalko87/jira-confluence-full-instance-backup/blob/master/docs/TROUBLESHOOTING.md).
@@ -269,16 +274,17 @@ Set `STORAGE_PROVIDER` + `STORAGE_DEST` (environment or `.env`; the low-level `p
 
 - **Encryption** (on when `ARCHIVE_PASSWORD` is set): 7-Zip AES-256 with encrypted headers. The password is blank by default, which gives an unencrypted archive — set one (Configure prompts for it); `--no-encrypt` forces a plain archive even when a password is set.
 - **Compression**: `ARCHIVE_COMPRESSION` / `--compression` `0`–`9`.
-- **Names**: `PRODUCT_NAME_TEMPLATE` names each product file — the downloaded `.zip` and, in the default per-product mode, its `.7z`; `ARCHIVE_NAME_TEMPLATE` names the single `.7z` and is used only with `ARCHIVE_MODE=combined`. Tokens: `{product} {site} {date} {time} {datetime} {timestamp} {year} {month} {day}`. Defaults: `{product}-{date}` and `atlassian-backup-{date}`. Keep `{product}` in `PRODUCT_NAME_TEMPLATE` — without it Jira and Confluence get the same file name and collide.
+- **Names**: `PRODUCT_NAME_TEMPLATE` names each product file — the downloaded `.zip` and, in the default per-product mode, its `.7z`; `ARCHIVE_NAME_TEMPLATE` names the single `.7z` and is used only with `ARCHIVE_MODE=combined`. Tokens: `{product} {site} {date} {time} {datetime} {timestamp} {year} {month} {day}`. Defaults: `{product}-{date}` and `atlassian-backup-{date}`. Keep `{product}` in `PRODUCT_NAME_TEMPLATE` — without it Jira and Confluence get the same file name, and the second export is refused instead of replacing the first.
 
 ## Integrity & housekeeping
 
-Each archive gets a manifest next to it — `<archive-stem>.manifest.json` (e.g. `jira-<date>.manifest.json`) in the default per-product mode, `manifest.json` in combined mode — with the timestamp, products, per-file + archive **sha256**, `complete: true` and `encrypted`; it is uploaded too.
+Each archive gets a manifest next to it — `<archive-stem>.manifest.json` (e.g. `jira-<date>.manifest.json`, or `atlassian-backup-<date>.manifest.json` in combined mode) — with the timestamp, products, per-file + archive **sha256**, `complete: true` and `encrypted`; it is uploaded too. (Up to 1.3.3 combined mode wrote a single `manifest.json`; it is still read.)
 
-- `--validate` — re-checksum the local archive(s) against their manifest(s).
-- `--cleanup [--keep-days N]` — remove `.7z` files in `./archive` that no complete manifest references (failed runs) and, once any complete manifest exists, **every file in `./out`** (including raw exports that were not archived yet); with `--keep-days N`, also files in `./archive` older than N days.
+- A download gets its real name only after its size and the ZIP contents have been checked, and `--archive` checks every `.zip` once more. A file that fails is not archived: the rest is, and the run exits 1. A download that fails the check is kept as `<name>.zip.invalid`; an interrupted one stays as `<name>.zip.part`, and the next run continues it if it downloads the same export under the same name.
+- `--validate` — re-checksum the local archive(s) against their manifest(s). Exits 1 on any mismatch, unreadable manifest or unfinished archive.
+- `--cleanup [--keep-days N]` — remove unfinished archives in `./archive` (failed runs; `--upload` skips them) and, once any complete manifest exists, **every file in `./out`** (including raw exports that were not archived yet); with `--keep-days N`, also files in `./archive` older than N days. If `--out` and `--archive-dir` are one folder, the finished archives and manifests in it stay. Do not run it while a backup is running.
 - `--skip-existing` — skip a product already backed up today.
-- `--dry-run` — preview any flow without API calls, archiving, or uploads.
+- `--dry-run` — preview the backup, archive, upload, notify and cleanup steps: no API calls, nothing written, nothing deleted.
 
 ---
 
@@ -308,6 +314,7 @@ The `Jenkinsfile` has nothing to edit — it reads the non-secret settings from 
 | `STORAGE_PROVIDER` | `gcs` (`gcs` \| `s3` \| `azure` \| `local`, or a comma list) |
 | `STORAGE_DEST` | `<YOUR_BUCKET>` (for `local`: an absolute path on the agent, outside the job workspace) |
 | `NOTIFY_CHANNELS` | `slack` (any comma list) |
+| `SMTP_PORT` / `SMTP_STARTTLS` / `SMTP_TLS_VERIFY` | `587` / `true` / `true` (these defaults apply when unset; `email` channel only) |
 
 Create a **Pipeline** job → *Pipeline script from SCM* → Git → this repo → `*/master` → Script Path `Jenkinsfile`, and add the credentials below (IDs **must match exactly** — the pipeline binds only the ones your config needs):
 
@@ -342,12 +349,12 @@ For a **private** mirror, create a Jenkins credential (username + token, or an S
 
 ## Cookie Refresh Procedure
 
-The Jira `tenant.session.token` JWT expires roughly every 30 days. When it does, Atlassian rejects the backup request with `403 "This feature is only accessible from the UI."` and the Jenkins Jira stage exits with code 2 (`Cookie auth rejected — cookies likely expired`); `jira-confluence-backup` prints the same error and exits 1. (Test connections describes that same 403 body as a UI-only-gate rejection "not a cookie problem" — the fix is identical either way: a fresh Copy as cURL.) Refresh takes ~60 seconds:
+The Jira `tenant.session.token` JWT expires roughly every 30 days. When it does, Atlassian rejects the backup request with `403 "This feature is only accessible from the UI."` and the Jenkins Jira stage exits with code 2 (`Cookie auth rejected - cookies likely expired`); `jira-confluence-backup` prints the same error and exits 1. (Test connections describes that same 403 body as a UI-only-gate rejection "not a cookie problem" — the fix is identical either way: a fresh Copy as cURL.) Refresh takes ~60 seconds:
 
 1. Log into Atlassian as the backup admin account.
 2. Open `https://<your-site>.atlassian.net/secure/admin/CloudExport.jspa`.
-3. **F12 → Network**, reload the page, right-click the `CloudExport.jspa` request (or any `/rest/backup/1/export/...` request) → **Copy → Copy as cURL**.
-4. Paste the whole cURL into `jira-confluence-backup --refresh-cookies` (or the menu's **Configure credentials**; both extract the cookies and save `./.env` — `--refresh-cookies` also writes `update-jira-cookies.groovy` for Jenkins), or into the `jira-cookies` Jenkins credential / `JIRA_COOKIES` in `.env`.
+3. **F12 → Network**, reload the page, right-click the `CloudExport.jspa` request (or any `/rest/backup/1/export/...` request) → **Copy → Copy as cURL (bash)** — the cmd format works too.
+4. Paste the whole cURL into `jira-confluence-backup --refresh-cookies` (or the menu's **Configure credentials**; both extract the cookies and save the `.env` file in use — `--refresh-cookies` also writes `update-jira-cookies.groovy` for Jenkins). By hand, the `jira-cookies` Jenkins credential and `JIRA_COOKIES` in `.env` take only the cookie string: the text in quotes after `-b`.
 
 The cookie blob must contain at least `tenant.session.token` and `atlassian.xsrf.token`. Other cookies such as `JSESSIONID` / `AWSALB` / `AWSALBCORS` are load-balancer/servlet cookies that some instances set and others don't — they're forwarded automatically when present, and not required. Using a real request's "Copy as cURL" (rather than the Application→Cookies list) ensures any that *are* needed come along.
 
@@ -361,11 +368,13 @@ Exit codes below are those of the backup modules the Jenkinsfile runs (`python -
 
 | Code | Meaning | Behavior |
 |---|---|---|
-| 200 | Backup queued / status returned | Continue polling |
+| 200 / 202 | Backup queued / status returned | Continue polling. A login page with HTTP 200 counts as expired cookies (Jira: exit 2) |
 | 403 | Auth rejected (UI-only gate) — usually expired cookies | Exit 2 — refresh Jira cookies (a 403 with any other body exits 1) |
 | 412 | 48-hour cooldown active | Default (`JIRA_COOLDOWN_ACTION=download-existing`): download the most recent existing backup instead. If there is none, or the action is `skip`: marker file + exit 3, which the default `balanced` policy marks UNSTABLE (yellow) — not a failure. The console script exits 0 here |
 | 400 | Body schema rejected | Investigate body (Atlassian schema change) |
-| 406 | Confluence cosmetic error | Ignore — backup actually started |
+| 406 | Confluence cosmetic error | Ignore — backup actually started. With the text "Backup frequency is limited" no new backup started: the most recent existing one is downloaded and the log says so |
+| 429 / 5xx / connection lost | Busy or restarting server | Waits (`Retry-After` is respected) and asks again: up to ~10 minutes while polling, `BACKUP_DOWNLOAD_MAX_ATTEMPTS` times for a download |
+| 500 on Jira `runbackup` | Atlassian can report an error although the export started ([JRACLOUD-94107](https://jira.atlassian.com/browse/JRACLOUD-94107)) | Continues if a new export task shows up, otherwise exit 1 |
 
 ---
 
@@ -385,14 +394,15 @@ All values come from environment variables, optionally loaded from `./.env` or `
 | `STORAGE_LAYOUT` | date-folder depth for object keys: `year-month` (default) / `year` / `year-month-day` / `flat` |
 | `STORAGE_PREFIX` | optional base prefix before the date folders — read only by `python -m backup.upload` (the Jenkins Upload stage; set it as a Jenkins global env var, the export does not carry it); ignored by `jira-confluence-backup` |
 | `BACKUP_CRON` | Jenkins schedule (default `H 2 * * 4`) |
-| `POLL_TIMEOUT` | max seconds to wait per backup (default `21600` = 6h); `jira-confluence-backup` currently applies it to Jira only — Confluence waits up to the default there |
+| `POLL_TIMEOUT` | max seconds to wait for each backup (default `21600` = 6h) |
 | `FAILURE_POLICY` / `JIRA_COOLDOWN_ACTION` / `ON_*` | pipeline behaviour per outcome (balanced / resilient / strict + per-outcome overrides) |
-| `BACKUP_DOWNLOAD_*` | resumable-download tunables (max attempts / read timeout / backoff) — set them as real environment variables; `jira-confluence-backup` currently ignores them in `.env` |
+| `BACKUP_DOWNLOAD_*` | resumable-download tunables (max attempts / read timeout / backoff); a blank or non-numeric value means the default |
+| `MIN_FREE_DISK_MB` | free space below which a download logs a warning (default `500`) |
 | `PYTHON_BIN` | Jenkins agent Python path (blank = auto-detect; set if `python` isn't on the service PATH) |
 | `S3_ENDPOINT_URL` | S3-compatible endpoint (s3 only) |
 | `GOOGLE_APPLICATION_CREDENTIALS` / `AWS_*` / `AZURE_STORAGE_CONNECTION_STRING` | Provider credentials |
 | `NOTIFY_CHANNELS` | Comma list of channels |
-| `NOTIFY_WEBHOOK_URL` / `SMTP_*` | Notification delivery |
+| `NOTIFY_WEBHOOK_URL` / `SMTP_*` | Notification delivery (`SMTP_TLS_VERIFY=false` accepts a self-signed certificate) |
 | `NOTIFY_SUBJECT_TEMPLATE` / `NOTIFY_BODY_TEMPLATE` | custom notification text (placeholders) |
 
 ---

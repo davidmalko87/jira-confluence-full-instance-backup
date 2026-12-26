@@ -14,8 +14,12 @@ Templates use {token} placeholders. Available tokens:
 Defaults reproduce the original names:
   per-product : "{product}-{date}"        -> jira-2026-05-26.zip
   archive     : "atlassian-backup-{date}" -> atlassian-backup-2026-05-26.7z
+
+Author: David Malko. Version: see backup.__version__ (history: CHANGELOG.md).
 """
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlparse
 
 DEFAULT_PRODUCT_TEMPLATE = "{product}-{date}"
@@ -40,7 +44,11 @@ def site_slug(site: str | None) -> str:
 
 def render_name(template: str, product: str, *, ext: str = "",
                 site: str | None = None, dt: datetime | None = None) -> str:
-    """Render a template into a filename. Raises ValueError on unknown tokens."""
+    """Render a template into a filename. A blank one means the default for `ext`.
+    Raises ValueError on unknown tokens and on characters that cannot be part of a
+    file name."""
+    if not template.strip():
+        template = DEFAULT_ARCHIVE_TEMPLATE if ext == ".7z" else DEFAULT_PRODUCT_TEMPLATE
     dt = dt or datetime.now(timezone.utc)
     values = {
         "product": product,
@@ -60,4 +68,24 @@ def render_name(template: str, product: str, *, ext: str = "",
             f"Unknown token {exc} in name template '{template}'. "
             f"Valid tokens: {', '.join('{' + t + '}' for t in _VALID_TOKENS)}"
         ) from exc
+    # On Windows a colon would not even fail: it opens a hidden stream of a shorter name.
+    bad = [c for c in ('\\/:*?"<>|' if os.name == "nt" else "/") if c in name]
+    if bad:
+        raise ValueError(f"Name template '{template}' gives '{name}': "
+                         f"{' '.join(bad)} cannot be part of a file name")
     return f"{name}{ext}"
+
+
+def check_export_name(template: str, product: str, out_dir: Path, *,
+                      site: str | None = None) -> None:
+    """Find a template that cannot work before an export is started, not hours later.
+
+    Raises ValueError for what render_name() refuses, and when the export would replace
+    a file that can be the other product's: without {product} both get the same name.
+    """
+    now = datetime.now(timezone.utc)
+    name, other = (render_name(template, p, ext=".zip", site=site, dt=now)
+                   for p in (product, "other"))
+    if name == other and (out_dir / name).exists():
+        raise ValueError(f"{out_dir / name} is there already and can be the backup of the other "
+                         f"product - add {{product}} to the name template '{template}'")

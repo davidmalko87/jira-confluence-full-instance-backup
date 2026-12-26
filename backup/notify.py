@@ -13,23 +13,33 @@ once, then rendered per selected channel. Pick channels with --channels:
 
 Webhook-based channels share one URL from --webhook-url or NOTIFY_WEBHOOK_URL.
 Email uses SMTP_* env vars. No third-party dependencies beyond `requests`.
+
+Author: David Malko. Version: see backup.__version__ (history: CHANGELOG.md).
 """
 import argparse
 import os
+import re
 import smtplib
+import ssl
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
-from . import jira, manifest
+from . import config, jira, manifest, transfer, ui
 
 # Warn in the notification when the Jira session cookie is within this many days
 # of expiry, so operators refresh it before a backup fails.
 COOKIE_WARN_DAYS = 7
+
+# A webhook that is busy gets a few tries: the message may be the only sign of a
+# failed backup. Kept short, because Jenkins ends an aborted build after a minute.
+WEBHOOK_ATTEMPTS = 3
+WEBHOOK_MAX_WAIT = 30
 
 
 @dataclass
@@ -191,9 +201,19 @@ def build_report(status: str, archive_dir: Path, build_url: str) -> BackupReport
 # ── Channel renderers — each raises on failure, returns None on success ──
 
 def _post_json(url: str, payload: dict) -> None:
-    resp = requests.post(url, json=payload, timeout=30)
+    """POST to a webhook. Whoever knows its URL can post, so errors name only the host."""
+    host = urlsplit(url).hostname or "the webhook URL (does it start with https:// ?)"
+    try:
+        resp = transfer.request_with_retry("post", url, attempts=WEBHOOK_ATTEMPTS, wait=5,
+                                           max_wait=WEBHOOK_MAX_WAIT, json=payload, timeout=30)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"{type(exc).__name__} from {host}") from None
     if resp.status_code >= 400:
-        raise RuntimeError(f"{resp.status_code}: {resp.text[:300]}")
+        body = resp.text[:300]
+        for piece in re.split(r"[/?&=]", url.split("://", 1)[-1])[1:]:
+            if len(piece) >= 8:
+                body = body.replace(piece, "***")       # an error page can quote the path
+        raise RuntimeError(f"HTTP {resp.status_code} from {host}: {ui.redact(body)}")
 
 
 def send_google_chat(report: BackupReport, url: str) -> None:
@@ -280,6 +300,19 @@ def send_webhook(report: BackupReport, url: str) -> None:
     })
 
 
+def _tls_context() -> ssl.SSLContext:
+    """Checks the mail server's certificate before the password is sent to it.
+
+    smtplib alone accepts any certificate. SMTP_TLS_VERIFY=false restores that, for
+    an internal relay with a self-signed one.
+    """
+    context = ssl.create_default_context()
+    if os.environ.get("SMTP_TLS_VERIFY", "true").strip().lower() == "false":
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def send_email(report: BackupReport, _url: str) -> None:
     host = os.environ.get("SMTP_HOST")
     sender = os.environ.get("SMTP_FROM")
@@ -287,7 +320,7 @@ def send_email(report: BackupReport, _url: str) -> None:
     if not host or not sender or not recipients:
         raise RuntimeError("email channel needs SMTP_HOST, SMTP_FROM, SMTP_TO")
 
-    port = int(os.environ.get("SMTP_PORT", "587"))
+    port = config.env_int("SMTP_PORT", 587)
     user = os.environ.get("SMTP_USER")
     password = os.environ.get("SMTP_PASSWORD")
     use_starttls = os.environ.get("SMTP_STARTTLS", "true").lower() != "false"
@@ -298,18 +331,23 @@ def send_email(report: BackupReport, _url: str) -> None:
     msg["To"] = recipients
     msg.set_content(report.body())
 
-    if port == 465:
-        with smtplib.SMTP_SSL(host, port, timeout=30) as s:
-            if user and password:
-                s.login(user, password)
-            s.send_message(msg)
-    else:
-        with smtplib.SMTP(host, port, timeout=30) as s:
-            if use_starttls:
-                s.starttls()
-            if user and password:
-                s.login(user, password)
-            s.send_message(msg)
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=30, context=_tls_context()) as s:
+                if user and password:
+                    s.login(user, password)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=30) as s:
+                if use_starttls:
+                    s.starttls(context=_tls_context())
+                if user and password:
+                    s.login(user, password)
+                s.send_message(msg)
+    except ssl.SSLCertVerificationError as exc:
+        raise RuntimeError(f"the certificate of {host} is not trusted ({exc}). For an internal "
+                           f"relay with a self-signed certificate set SMTP_TLS_VERIFY=false"
+                           ) from exc
 
 
 WEBHOOK_CHANNELS = {
@@ -335,12 +373,12 @@ def dispatch(channels: list[str], report: "BackupReport", webhook_url: str) -> i
             CHANNELS[channel](report, webhook_url)
             print(f"[OK] notified: {channel}")
         except Exception as exc:  # report and continue to next channel
-            print(f"[ERROR] {channel} failed: {exc}", file=sys.stderr)
+            print(f"[ERROR] {channel} failed: {ui.redact(exc)}", file=sys.stderr)
             failures += 1
     return failures
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Send backup status to channels")
     parser.add_argument("--channels", required=True,
                         help=f"Comma list of: {','.join(sorted(CHANNELS))}")

@@ -23,6 +23,7 @@ build/
 # Env files: ignore real ones, keep the placeholder template
 .env
 .env.*
+*.env
 !.env.example
 config.local.*
 *.json.local
@@ -57,11 +58,22 @@ jira-cookies*
 .cache-*
 .cache/
 
-# Backup artifacts (local testing)
+# Captured requests and exports — a copied cURL holds the admin session cookies
+curl*.txt
+*.curl
+*.har
+*.csv
+
+# Backup artifacts (local testing); backups/ is the default STORAGE_DEST
 out/
 archive/
+backups/
 *.7z
 *.zip
+*.part
+*.invalid
+*.manifest.json
+*.log
 
 # Claude Code — personal/local, not shared in the public repo
 CLAUDE.md

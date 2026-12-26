@@ -22,6 +22,8 @@ Credentials come from env vars bound by Jenkins withCredentials — never args:
          optional AWS_ENDPOINT_URL (or --endpoint-url) for S3-compatible stores
   azure  AZURE_STORAGE_CONNECTION_STRING
   local  none
+
+Author: David Malko. Version: see backup.__version__ (history: CHANGELOG.md).
 """
 import argparse
 import os
@@ -30,38 +32,54 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
-from . import ui
+from . import manifest, ui
 
 
 CHUNK = 8 * 1024 * 1024  # 8 MiB
+AZURE_BLOCK = 4 * 1024 * 1024     # the SDK's default block size
+AZURE_MAX_BLOCKS = 50_000         # a block blob holds no more
 
 
-def _missing_sdk(provider: str, pip_name: str) -> NoReturn:
-    print(f"[ERROR] Provider '{provider}' needs a package that isn't installed.",
-          file=sys.stderr)
-    print(f"[HINT]  pip install {pip_name}", file=sys.stderr)
-    sys.exit(1)
+def _missing_sdk(provider: str) -> NoReturn:
+    """An ordinary error, not sys.exit(): other targets and the notification still run."""
+    raise RuntimeError(
+        f"the {provider} SDK isn't installed - pip install "
+        f"\"jira-confluence-full-instance-backup[{provider}]\" "
+        f"(from a clone: pip install -r requirements-{provider}.txt)")
 
 
-def upload_gcs(dest: str, src: Path, key: str, **_) -> int:
+def _gcs_checksum() -> str:
+    """crc32c, or md5 where only its pure-Python version is there (hours for a large file)."""
+    try:
+        import google_crc32c                               # comes with the SDK
+    except ImportError:
+        return "crc32c"
+    return "md5" if google_crc32c.implementation == "python" else "crc32c"
+
+
+def upload_gcs(dest: str, src: Path, key: str, **_: Any) -> int:
     """dest = bucket name. Uses GOOGLE_APPLICATION_CREDENTIALS."""
     try:
         from google.cloud import storage
+        from google.cloud.storage.retry import DEFAULT_RETRY
     except ImportError:
-        _missing_sdk("gcs", "google-cloud-storage")
+        _missing_sdk("gcs")
 
     client = storage.Client()
     blob = client.bucket(dest).blob(key)
     blob.chunk_size = CHUNK
-    blob.upload_from_filename(str(src), timeout=600)
+    # Spelled out because SDK 2.x by default neither retries nor checks an upload,
+    # and 3.x does both.
+    blob.upload_from_filename(str(src), timeout=600, checksum=_gcs_checksum(),
+                              retry=DEFAULT_RETRY)
     return src.stat().st_size
 
 
 def upload_s3(dest: str, src: Path, key: str, *,
               endpoint_url: str | None = None, region: str | None = None,
-              **_) -> int:
+              **_: Any) -> int:
     """
     dest = bucket name. Uses standard AWS_* env credentials.
     endpoint_url enables S3-compatible stores (Cloudflare R2, Backblaze B2,
@@ -70,37 +88,52 @@ def upload_s3(dest: str, src: Path, key: str, *,
     try:
         import boto3
     except ImportError:
-        _missing_sdk("s3", "boto3")
+        _missing_sdk("s3")
 
     client = boto3.client("s3", endpoint_url=endpoint_url, region_name=region)
     client.upload_file(str(src), dest, key)
     return src.stat().st_size
 
 
-def upload_azure(dest: str, src: Path, key: str, **_) -> int:
+def _azure_block_size(size: int) -> int:
+    """Block size (whole MiB) that keeps a blob of `size` bytes within the block limit."""
+    mib = 1024 * 1024
+    needed = -(-size // AZURE_MAX_BLOCKS)                  # rounded up
+    return max(AZURE_BLOCK, -(-needed // mib) * mib)
+
+
+def upload_azure(dest: str, src: Path, key: str, **_: Any) -> int:
     """dest = container name. Uses AZURE_STORAGE_CONNECTION_STRING."""
-    import os
     try:
         from azure.storage.blob import BlobServiceClient
     except ImportError:
-        _missing_sdk("azure", "azure-storage-blob")
+        _missing_sdk("azure")
 
     conn = os.environ.get("AZURE_STORAGE_CONNECTION_STRING")
     if not conn:
-        sys.exit("AZURE_STORAGE_CONNECTION_STRING env var not set")
+        raise RuntimeError("AZURE_STORAGE_CONNECTION_STRING is not set")
 
-    service = BlobServiceClient.from_connection_string(conn)
+    # The SDK does not enlarge its blocks for a large file: above ~195 GiB the
+    # upload would fail at the end, after hours.
+    service = BlobServiceClient.from_connection_string(
+        conn, max_block_size=_azure_block_size(src.stat().st_size))
     blob = service.get_blob_client(container=dest, blob=key)
     with open(src, "rb") as f:
         blob.upload_blob(f, overwrite=True, max_concurrency=4)
     return src.stat().st_size
 
 
-def upload_local(dest: str, src: Path, key: str, **_) -> int:
+def upload_local(dest: str, src: Path, key: str, **_: Any) -> int:
     """dest = a local/mounted directory. No SDK; copies preserving the key path."""
     target = Path(dest) / key
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, target)
+    # A share that drops halfway must not leave a cut archive under the real name.
+    unfinished = target.with_name(f"{target.name}.part")
+    try:
+        shutil.copy2(src, unfinished)
+        os.replace(unfinished, target)
+    finally:
+        unfinished.unlink(missing_ok=True)
     return target.stat().st_size
 
 
@@ -142,19 +175,17 @@ def test_storage(provider: str, dest: str, *, endpoint_url: str | None = None,
         return True, f"local path writable: {target.resolve()}"
 
     key = f"_connection-test/{stamp}.txt"
-    tmp = Path(tempfile.gettempdir()) / f"conn-test-{stamp}.txt"
-    tmp.write_text("connection test", encoding="utf-8")
     try:
-        BACKENDS[provider](dest, tmp, key, endpoint_url=endpoint_url, region=region)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            probe = Path(folder) / "probe.txt"
+            probe.write_text("connection test", encoding="utf-8")
+            BACKENDS[provider](dest, probe, key, endpoint_url=endpoint_url, region=region)
         return True, (f"write OK -> {provider}:{dest}/{key} "
                       f"(left a tiny marker; lifecycle rule will remove it)")
-    except SystemExit:                       # _missing_sdk → SystemExit
-        return False, (f"the {provider} SDK isn't installed "
-                       f"(pip install -r requirements-{provider}.txt)")
+    except RuntimeError as exc:              # SDK or credentials missing
+        return False, str(exc)
     except Exception as exc:                 # auth / bucket / permission error
         return False, f"write failed: {exc}"
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 _LAYOUTS = {
@@ -179,10 +210,18 @@ def _combine_prefix(base: str, date_prefix: str) -> str:
 
 def run_upload(provider: str, dest: str, in_dir: Path, *, prefix: str = "",
                endpoint_url: str | None = None, region: str | None = None) -> list[str]:
-    """Upload every *.7z (and every manifest *.json) in in_dir to <provider>:<dest>/<prefix>/."""
-    archives = sorted(in_dir.glob("*.7z"))
+    """Upload every *.7z (and every manifest *.json) in in_dir to <provider>:<dest>/<prefix>/.
+
+    Except what a killed run left behind: up to 1.3.3 a cut-off archive had its real name.
+    """
+    archives = []
+    for path in sorted(in_dir.glob("*.7z")):
+        if manifest.is_finished_archive(path):
+            archives.append(path)
+        else:
+            ui.warn(f"Not uploaded: {path.name} is unfinished (failed run) - see --cleanup")
     if not archives:
-        raise RuntimeError(f"No .7z files found in {in_dir}")
+        raise RuntimeError(f"No finished .7z files found in {in_dir}")
 
     backend = BACKENDS[provider]
     # Upload the manifest(s) alongside the archives so each stored archive is
@@ -216,7 +255,7 @@ def parse_targets(provider_csv: str, dest_csv: str) -> list[tuple[str, str]]:
     if len(providers) != len(dests):
         raise RuntimeError(
             f"provider/destination count mismatch: {len(providers)} provider(s) "
-            f"{providers} vs {len(dests)} dest(s) {dests} — they must align 1:1")
+            f"{providers} vs {len(dests)} dest(s) {dests} - they must align 1:1")
     unknown = [p for p in providers if p not in BACKENDS]
     if unknown:
         raise RuntimeError(f"unknown provider(s) {unknown}; choose from "
@@ -256,7 +295,7 @@ def run_upload_multi(provider_csv: str, dest_csv: str, in_dir: Path, *, prefix: 
     return keys
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Upload backups to a cloud object store")
     parser.add_argument("--provider", default="gcs",
                         help="Backend(s), comma list: gcs,s3,azure,local")
@@ -286,7 +325,7 @@ def main():
                          prefix=full_prefix,
                          endpoint_url=args.endpoint_url, region=args.region)
     except RuntimeError as exc:
-        sys.exit(str(exc))
+        sys.exit(ui.redact(exc))
 
 
 if __name__ == "__main__":
