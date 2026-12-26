@@ -85,8 +85,10 @@ get up to three tries.
 | `ModuleNotFoundError: requests` | Dependencies not installed | `pip install jira-confluence-full-instance-backup` (clone: `pip install -r requirements.txt`) |
 | `N file(s) in out are not valid exports and were not archived` | A `.zip` in `./out` is cut off or is no ZIP at all, e.g. left by a failed download of version 1.3.3 or older. The other exports are archived | Delete the file (or download it again), then `jira-confluence-backup --archive --upload` |
 | `... is there already and can be the backup of the other product` | `PRODUCT_NAME_TEMPLATE` has no `{product}`, so Jira and Confluence get the same file name. Versions up to 1.3.3 failed with a corrupt file | Add `{product}` to the template, e.g. `{product}-{site}-{date}` |
-| `Not uploaded: ... is unfinished (failed run)` | A run was killed while it packed this `.7z`. The finished archives are uploaded | `jira-confluence-backup --cleanup` removes it |
+| `Not uploaded: ... is unfinished (failed run)` | A run was killed while it packed this `.7z`. The finished archives are uploaded | `jira-confluence-backup --archive --upload` packs and ships the exports in `./out`, then `jira-confluence-backup --cleanup` removes the file. Keep this order, because `--cleanup` also empties `./out` |
+| `unfinished archive: ...` (`--validate`, exit 1) | A run was stopped while it packed this archive, or a run is still packing it | Let a running backup end. After a stopped one run `jira-confluence-backup --archive --upload` to pack and ship the exports in `./out`, then `jira-confluence-backup --cleanup` to remove the file. Keep this order, because `--cleanup` also empties `./out` |
 | `... cannot be combined - run them one after the other` (exit 2) | Only one of these actions would run; older versions silently dropped the others | Chain them: `jira-confluence-backup --all && jira-confluence-backup --cleanup --keep-days 28` |
+| `... cannot be used in the menu - add an action flag` (exit 2) | A modifier such as `--dry-run` was given without an action. Older versions opened the menu, which ignored it | Add the action, e.g. `jira-confluence-backup --all --dry-run` |
 | No colors in the menu | `rich` not installed (plain ASCII fallback) | Optional: `pip install "jira-confluence-full-instance-backup[ui]"` (clone: `pip install -r requirements-ui.txt`) |
 
 ## Jenkins

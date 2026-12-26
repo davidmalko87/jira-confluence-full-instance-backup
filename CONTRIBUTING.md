@@ -108,8 +108,8 @@ Backup modules run by the Jenkinsfile (`python -m backup.jira` / `backup.conflue
 - `3` — Jira cooldown / nothing downloaded (the Jenkinsfile's `cooldown` outcome)
 
 The `jira-confluence-backup` console script returns only `0` (success, including a
-cooldown skip) or `1` (any failure), plus `2` for a usage error (argparse, and flags
-that cannot be combined).
+cooldown skip) or `1` (any failure), plus `2` for a usage error (argparse, flags that
+cannot be combined, and modifiers without an action flag that the menu would ignore).
 
 ---
 

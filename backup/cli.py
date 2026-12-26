@@ -636,7 +636,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Atlassian full-instance backup (menu + CLI)",
         epilog="--backup, --archive, --upload and --notify can be combined and run in this "
-               "order; every other action runs on its own.")
+               "order; every other action runs on its own. Without an action the interactive "
+               "menu opens. Of the other flags only --out, --archive-dir, --env-file and "
+               "--compression work there.")
     p.add_argument("--backup", metavar="LIST", type=_product_list,
                    help="Comma list: jira,confluence (or 'all')")
     p.add_argument("--archive", action="store_true", help="Archive ./out into .7z")
@@ -677,10 +679,24 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _refuse_dropped_flags(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    """Usage error for combinations of which only one part would run.
+# Modifiers the menu would ignore, each with an example of its use. If several were given, the
+# message shows the example listed first, and always with --dry-run if that was one of them:
+# whoever copies the example must not delete files instead of seeing a preview.
+_NOT_IN_MENU = {
+    "keep_days": "--cleanup --keep-days {keep_days}",
+    "download_existing": "--backup jira --download-existing",
+    "skip_existing": "--all --skip-existing",
+    "no_encrypt": "--archive --no-encrypt",
+    "build_url": "--all --build-url URL",
+    "dry_run": "--all --dry-run",
+}
 
-    "--all --cleanup" used to clean up, take no backup and exit 0.
+
+def _refuse_dropped_flags(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Usage error for flags that would be dropped without a word.
+
+    "--all --cleanup" used to clean up, take no backup and exit 0. "--dry-run" alone opened
+    the menu, where files were deleted and backups started for real.
     """
     solo = [f for f in ("configure", "export_jenkins", "refresh_cookies", "show_config",
                         "test_connection", "validate", "cleanup") if getattr(args, f)]
@@ -691,6 +707,13 @@ def _refuse_dropped_flags(parser: argparse.ArgumentParser, args: argparse.Namesp
     if args.dry_run and solo and solo[0] in ("configure", "export_jenkins", "refresh_cookies",
                                              "test_connection"):
         parser.error(f"--{solo[0].replace('_', '-')} has no --dry-run")
+    ignored = [f for f in _NOT_IN_MENU if getattr(args, f) != parser.get_default(f)]
+    if ignored and not solo and not steps:
+        flags = ", ".join(f"--{f.replace('_', '-')}" for f in ignored)
+        example = _NOT_IN_MENU[ignored[0]].format(keep_days=args.keep_days)
+        if args.dry_run and "--dry-run" not in example:
+            example += " --dry-run"
+        parser.error(f"{flags} cannot be used in the menu - add an action flag, e.g. {example}")
 
 
 def main(argv: list[str] | None = None) -> int:

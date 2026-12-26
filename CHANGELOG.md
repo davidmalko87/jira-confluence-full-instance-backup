@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ---
 
+## [1.4.1] - 2026-12-26
+
+### Fixed
+- **`--dry-run` without an action flag** opened the interactive menu, which ignored it. Cleanup then deleted files, and a Jira backup was started for real and used up the 48-hour cooldown. It is now a usage error (exit code 2) that shows an example such as `--all --dry-run`. The same goes for the other modifiers that the menu ignored: `--skip-existing`, `--download-existing`, `--no-encrypt`, `--keep-days` and `--build-url`. `--out`, `--archive-dir`, `--env-file` and `--compression` work in the menu as before.
+- **`--validate` missed the unfinished archive of a stopped run** and reported a valid backup with exit code 0. Since 1.4.0 such a file is called `<archive>.7z.<random>.part`, and only `--cleanup` looked for that name. `--validate` now names the file and exits with 1, also while a run is still packing it. After a stopped run pack again with `--archive` first and then use `--cleanup`, which removes the file but also empties `./out`.
+
+---
+
 ## [1.4.0] - 2026-12-26
 
 ### Fixed
@@ -360,6 +368,7 @@ First stable release. The full **backup → restore round-trip is now verified e
 - **Connection test** with Jira session-token (JWT) expiry warning.
 - `rich`-optional, ASCII-safe console output (safe on legacy Windows consoles).
 
+[1.4.1]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.4.1
 [1.4.0]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.4.0
 [1.3.3]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.3.3
 [1.3.2]: https://github.com/davidmalko87/jira-confluence-full-instance-backup/releases/tag/v1.3.2

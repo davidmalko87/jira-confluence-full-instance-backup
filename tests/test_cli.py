@@ -109,6 +109,44 @@ def test_dry_run_is_refused_where_it_does_not_exist(steps, flag):
     assert steps == []
 
 
+@pytest.mark.parametrize("argv", [
+    "--dry-run", "--skip-existing", "--download-existing", "--no-encrypt", "--keep-days 28",
+    "--keep-days 0", "--build-url https://ci.example.test/7", "--dry-run --keep-days 365",
+    "--dry-run --skip-existing", "--dry-run --download-existing", "--dry-run --no-encrypt",
+    "--dry-run --build-url https://ci.example.test/7",
+])
+def test_modifiers_the_menu_ignores_are_refused(steps, argv, capsys):
+    # "--dry-run" alone opened the menu, where Cleanup deleted files and Backup was a real one.
+    assert _exit_code(argv.split()) == 2
+    assert steps == []
+    message, example = capsys.readouterr().err.splitlines()[-1].split("e.g. ")
+    given = [word for word in argv.split() if word.startswith("--")]
+    assert all(flag in message for flag in given)
+    # Whoever copies the example must not lose the preview or another number of days.
+    assert all(flag in example.split() for flag in given)
+    assert "--keep-days" not in given or argv.split()[-1] in example.split()
+    assert _exit_code(example.split()) == 0 and steps[0][0] != "menu"     # the advice works
+
+
+def test_the_menu_opens_only_with_modifiers_it_uses(steps):
+    # A new modifier has to be handed to the menu or be refused without an action flag.
+    opened = set()
+    for name, default in vars(cli.build_parser().parse_args([])).items():
+        flag = f"--{name.replace('_', '-')}"
+        steps.clear()
+        _exit_code([flag] if default is False else [flag, "1"])
+        if [step for step, _, _ in steps] == ["menu"]:
+            opened.add(flag)
+    assert opened == {"--out", "--archive-dir", "--env-file", "--compression"}
+
+
+def test_menu_gets_the_modifiers_it_uses(steps):
+    assert _exit_code("--out o --archive-dir a --env-file x.env --compression 9".split()) == 0
+    [(step, (cfg, out, arc), _)] = steps
+    assert (step, out, arc) == ("menu", Path("o"), Path("a"))
+    assert (cfg.env_file, cfg.archive_compression) == (Path("x.env"), "9")
+
+
 def test_missing_env_file_is_mentioned(steps, capsys):
     assert _exit_code(["--show-config", "--env-file", "nope.env"]) == 0
     assert "nope.env does not exist" in capsys.readouterr().out
@@ -325,6 +363,19 @@ def test_validate_mentions_an_archive_without_manifest(tmp_path, make_export, ca
     (arc / "jira-2026-12-24.manifest.json").unlink()
     assert _exit_code(["--validate"]) == 0
     assert re.search("no manifest.*jira-2026-12-24.7z", capsys.readouterr().out)
+
+
+def test_validate_fails_on_an_unfinished_archive(tmp_path, make_export, capsys):
+    # Killed while it packed Jira, after Confluence was done: "Backup valid", exit 0.
+    out, arc = tmp_path / "out", tmp_path / "archive"
+    out.mkdir()
+    (out / "confluence-2026-12-25.zip").write_bytes(make_export("confluence"))
+    archive.run_archive(out, arc, level=0)
+    (arc / "jira-2026-12-25.7z.1a2b3c4d.part").write_bytes(b"7z\xbc\xaf\x27\x1c" + bytes(200))
+    assert _exit_code(["--validate"]) == 1
+    shown = capsys.readouterr()
+    assert "jira-2026-12-25.7z.1a2b3c4d.part" in shown.err
+    assert "Backup valid" not in shown.out
 
 
 # ---- cookies and Configure ----

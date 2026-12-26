@@ -217,6 +217,16 @@ def unlisted_archives(archive_dir: Path) -> list[Path]:
     return [p for p in sorted(archive_dir.glob("*.7z")) if p.name not in listed]
 
 
+def unfinished_archives(archive_dir: Path) -> list[Path]:
+    """The archives in archive_dir whose run was stopped, or is still packing them.
+
+    That is a file with PACKING_SUFFIX, or a cut-off .7z of version 1.3.3 or older.
+    validate() reports what cleanup() removes, so both ask here.
+    """
+    return [*(p for p in unlisted_archives(archive_dir) if not is_finished_archive(p)),
+            *sorted(archive_dir.glob(f"*.7z.*{PACKING_SUFFIX}"))]
+
+
 def _validate_one(archive_dir: Path, man: dict) -> list[str]:
     issues = []
     arch = man.get("archive") or {}
@@ -241,8 +251,10 @@ def validate(archive_dir: Path) -> tuple[bool, list[str]]:
     unlisted_archives() for those.
     """
     paths = manifest_paths(archive_dir)
-    issues = [f"unfinished archive without a manifest: {p.name} (failed run - see --cleanup)"
-              for p in unlisted_archives(archive_dir) if not is_finished_archive(p)]
+    # --archive first: --cleanup also empties ./out, where the export may be the only copy.
+    issues = [f"unfinished archive: {p.name} - still being packed, or left by a stopped run "
+              "(pack again with --archive, then --cleanup removes this file)"
+              for p in unfinished_archives(archive_dir)]
     if not paths:
         return False, ["No manifest found - backup incomplete or missing", *issues]
     for path in paths:
@@ -275,8 +287,7 @@ def cleanup(out_dir: Path, archive_dir: Path, keep_days: int | None = None, *,
     every combined run overwrote the manifest of the one before.
     Returns the list of removed paths; with dry_run nothing is removed.
     """
-    doomed = [*(p for p in unlisted_archives(archive_dir) if not is_finished_archive(p)),
-              *sorted(archive_dir.glob(f"*.7z.*{PACKING_SUFFIX}"))]
+    doomed = unfinished_archives(archive_dir)
 
     if any(m.get("complete") for m in read_all(archive_dir)) and out_dir.exists():
         shared = out_dir.resolve() == archive_dir.resolve()

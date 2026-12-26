@@ -8,4 +8,4 @@ archive, upload, notify); the dual-mode CLI/menu is ``backup.cli`` (also the
 Author: David Malko. The version below is the one of every module; CHANGELOG.md
 has the dates.
 """
-__version__ = "1.4.0"
+__version__ = "1.4.1"

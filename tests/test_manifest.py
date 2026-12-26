@@ -284,6 +284,20 @@ def test_validate_reports_an_unfinished_archive(store):
     assert any("confluence-2026-12-24.7z" in i for i in issues)
 
 
+def test_validate_names_what_cleanup_removes(store):
+    # Each had its own idea of "unfinished". --validate did not know the .part files of 1.4.0.
+    out, arc = store                                     # with the cut-off .7z of an old run
+    (arc / "jira-2026-12-26.7z.1a2b3c4d.part").write_bytes(b"7z\xbc\xaf\x27\x1c" + bytes(200))
+    ok, issues = manifest.validate(arc)
+    removed = [Path(p).name for p in manifest.cleanup(out, arc) if Path(p).parent == arc]
+    assert removed == ["confluence-2026-12-24.7z", "jira-2026-12-26.7z.1a2b3c4d.part"]
+    assert ok is False and len(issues) == 2
+    for name, issue in zip(removed, issues):
+        # In this order: --cleanup also empties ./out, where the export may be the only copy.
+        assert name in issue and issue.index("--archive") < issue.index("--cleanup")
+    assert manifest.validate(arc) == (True, [])
+
+
 def test_validate_reports_an_unreadable_manifest(store):
     out, arc = store
     manifest.cleanup(out, arc)
