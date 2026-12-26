@@ -209,7 +209,7 @@ jira-confluence-backup --export-jenkins                     # write jenkins-setu
 | `--env-file PATH` | Use `PATH` instead of `./.env` (read, and saved to by `--configure` / `--refresh-cookies`) |
 | `--build-url URL` | Build link included in notifications |
 
-Modifiers need an action flag (`--all`, `--backup`, `--archive`, `--upload`, `--notify`, `--validate`, `--cleanup`, …) — on their own they open the interactive menu, which needs a terminal (so not under cron).
+Modifiers need an action flag (`--all`, `--backup`, `--archive`, `--upload`, `--notify`, `--validate`, `--cleanup`, …). Without one the interactive menu opens, which needs a terminal (so not under cron). Only `--out`, `--archive-dir`, `--env-file` and `--compression` work in the menu. Any other modifier without an action flag, such as `--dry-run` alone, is a usage error (exit 2).
 
 `--backup`, `--archive`, `--upload` and `--notify` can be combined; `--all` stands for all four. Every other action flag runs on its own: a combination such as `--all --cleanup` is a usage error (exit 2), and so is an unknown name in `--backup`.
 
@@ -281,7 +281,7 @@ Set `STORAGE_PROVIDER` + `STORAGE_DEST` (environment or `.env`; the low-level `p
 Each archive gets a manifest next to it — `<archive-stem>.manifest.json` (e.g. `jira-<date>.manifest.json`, or `atlassian-backup-<date>.manifest.json` in combined mode) — with the timestamp, products, per-file + archive **sha256**, `complete: true` and `encrypted`; it is uploaded too. (Up to 1.3.3 combined mode wrote a single `manifest.json`; it is still read.)
 
 - A download gets its real name only after its size and the ZIP contents have been checked, and `--archive` checks every `.zip` once more. A file that fails is not archived: the rest is, and the run exits 1. A download that fails the check is kept as `<name>.zip.invalid`; an interrupted one stays as `<name>.zip.part`, and the next run continues it if it downloads the same export under the same name.
-- `--validate` — re-checksum the local archive(s) against their manifest(s). Exits 1 on any mismatch, unreadable manifest or unfinished archive.
+- `--validate` — re-checksum the local archive(s) against their manifest(s). Exits 1 on any mismatch, unreadable manifest or unfinished archive. An archive is unfinished (`<archive>.7z.<random>.part`) when its run was stopped or is still packing it, so validate after a backup and not during it. After a stopped run pack again with `--archive` first and then use `--cleanup`, which also empties `./out`.
 - `--cleanup [--keep-days N]` — remove unfinished archives in `./archive` (failed runs; `--upload` skips them) and, once any complete manifest exists, **every file in `./out`** (including raw exports that were not archived yet); with `--keep-days N`, also files in `./archive` older than N days. If `--out` and `--archive-dir` are one folder, the finished archives and manifests in it stay. Do not run it while a backup is running.
 - `--skip-existing` — skip a product already backed up today.
 - `--dry-run` — preview the backup, archive, upload, notify and cleanup steps: no API calls, nothing written, nothing deleted.

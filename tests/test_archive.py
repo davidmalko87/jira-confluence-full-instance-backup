@@ -7,6 +7,7 @@ manifest per product and the manifests validate, and that only verified exports
 are ever packed.
 """
 import json
+import re
 
 import py7zr
 import pytest
@@ -162,6 +163,25 @@ def test_two_runs_at_once_do_not_mix_their_archives(tmp_path, in_dir, make_expor
     assert (tmp_path / "x" / "jira-2026-12-25.zip").read_bytes() == export
     assert manifest.validate(arc_dir) == (True, [])
     assert _names(arc_dir) == ["jira-2026-12-25.7z", "jira-2026-12-25.manifest.json"]
+
+
+def test_validate_sees_an_archive_that_is_being_packed(tmp_path, in_dir, make_export, monkeypatch):
+    # What a run leaves that is killed here: Confluence is complete, Jira is not.
+    for product in ("confluence", "jira"):
+        _zip(in_dir / f"{product}-2026-12-25.zip", make_export(product))
+    arc_dir = tmp_path / "archive"
+    write = py7zr.SevenZipFile.write
+    seen = []
+
+    def look_meanwhile(self, *args, **kwargs):
+        seen.append(manifest.validate(arc_dir))
+        return write(self, *args, **kwargs)
+    monkeypatch.setattr(py7zr.SevenZipFile, "write", look_meanwhile)
+    archive.run_archive(in_dir, arc_dir, level=0)
+    ok, issues = seen[1]
+    assert ok is False and len(issues) == 1
+    assert re.search(r"jira-2026-12-25\.7z\.\w+\.part", issues[0])
+    assert manifest.validate(arc_dir) == (True, [])             # a finished run leaves no .part
 
 
 # ---- combined mode: one manifest per archive ----

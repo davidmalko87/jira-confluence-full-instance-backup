@@ -219,7 +219,9 @@ def run_upload(provider: str, dest: str, in_dir: Path, *, prefix: str = "",
         if manifest.is_finished_archive(path):
             archives.append(path)
         else:
-            ui.warn(f"Not uploaded: {path.name} is unfinished (failed run) - see --cleanup")
+            # Not --cleanup first: it also empties ./out, where the export may be the only copy.
+            ui.warn(f"Not uploaded: {path.name} is unfinished (failed run) - pack again with "
+                    "--archive, then --cleanup removes this file")
     if not archives:
         raise RuntimeError(f"No finished .7z files found in {in_dir}")
 
